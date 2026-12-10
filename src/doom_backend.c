@@ -4,6 +4,7 @@
  * single-byte DG_GetKey cannot carry both the key Doom acts on and the
  * character it types, which cheats and savegame names read. */
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "doomgeneric.h"
 #include "d_event.h"
@@ -16,8 +17,17 @@
  * the vanilla emulation of a bug. */
 int vanilla_keyboard_mapping = 0;
 
+/* Last of Doom's exit functions (I_AtExit runs them newest first), so
+ * the game's own quit, F10 then y, ends the process: doomgeneric's I_Quit
+ * runs the exit functions and returns. */
+static void exit_after_quit(void)
+{
+    exit(0);
+}
+
 void DG_Init(void)
 {
+    I_AtExit(exit_after_quit, false);
 }
 
 void DG_DrawFrame(void)
@@ -45,15 +55,22 @@ void I_InitInput(void)
 {
 }
 
+/* Doom's event ring (d_event.c) holds MAXEVENTS - 1 events and overwrites
+ * on overflow.  Doom empties it right after each I_GetEvent (BuildNewTic:
+ * I_StartTic, then ProcessEvents), so a call posts at most that many;
+ * the rest wait in our queue for the next tic. */
+#define DOOM_EVENT_ROOM (64 - 1)
+
 void I_GetEvent(void)
 {
-    struct input_event edge;
+    struct input_event edges[DOOM_EVENT_ROOM];
     session_pump(0);
-    while (input_pop(&session.input, &edge)) {
+    int count = input_take(&session.input, edges, DOOM_EVENT_ROOM);
+    for (int i = 0; i < count; i++) {
         event_t event = {
-            .type = edge.pressed ? ev_keydown : ev_keyup,
-            .data1 = edge.key,
-            .data2 = edge.typed,
+            .type = edges[i].pressed ? ev_keydown : ev_keyup,
+            .data1 = edges[i].key,
+            .data2 = edges[i].typed,
         };
         D_PostEvent(&event);
     }

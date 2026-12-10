@@ -324,13 +324,70 @@ static void test_input(void)
     input_reset(&in);
     CHECK(!input_pop(&in, &e));
 
-    /* A full queue keeps the newest edges. */
-    for (int i = 0; i < INPUT_QUEUE + 10; i++)
-        input_key(&in, "Enter", true, true);
-    n = 0;
+    /* DOOM-03: a repeat after a reset must not put the key down again. */
+    input_init(&in);
+    input_key(&in, "KeyW", true, false);
+    input_reset(&in);
     while (input_pop(&in, &e))
+        ;
+    CHECK(input_key(&in, "KeyW", true, true) == 0);
+    CHECK(!input_pop(&in, &e));
+    input_key(&in, "KeyW", false, false);
+    CHECK(!input_pop(&in, &e));
+    /* ...and a fresh press after it is tracked, so its release goes. */
+    input_key(&in, "KeyW", true, false);
+    input_key(&in, "KeyW", true, true);
+    input_reset(&in);
+    int down = 0, up = 0;
+    while (input_pop(&in, &e))
+        e.pressed ? down++ : up++;
+    CHECK(down == 2 && up == 1);
+
+    /* A flood of repeats never crowds out the release. */
+    input_init(&in);
+    input_key(&in, "Enter", true, false);
+    for (int i = 0; i < INPUT_QUEUE * 2; i++)
+        input_key(&in, "Enter", true, true);
+    input_key(&in, "Enter", false, false);
+    n = 0;
+    struct input_event last = { true, 0, 0 };
+    while (input_pop(&in, &e)) {
         n++;
-    CHECK(n == INPUT_QUEUE);
+        last = e;
+    }
+    CHECK(n <= INPUT_QUEUE && n > INPUT_QUEUE / 2);
+    CHECK(!last.pressed && last.key == KEY_ENTER);
+
+    /* Many held keys and a full queue: reset still releases every one. */
+    input_init(&in);
+    int held = 0;
+    for (int i = 0; i < keymap_size; i++)
+        if (input_key(&in, keymap_table[i].code, true, false) == 0)
+            held++;
+    for (int i = 0; i < INPUT_QUEUE; i++)
+        input_key(&in, "Space", true, true);
+    input_reset(&in);
+    uint8_t is_down[256] = { 0 };
+    while (input_pop(&in, &e))
+        is_down[e.key] = e.pressed;
+    int stuck = 0;
+    for (int k = 0; k < 256; k++)
+        stuck += is_down[k];
+    CHECK(held == keymap_size && in.held_count == 0 && stuck == 0);
+
+    /* DOOM-04: Doom takes at most its ring's room a tic, in order; the
+     * rest waits. */
+    input_init(&in);
+    for (int i = 0; i < 50; i++) {
+        input_key(&in, "KeyQ", true, false);
+        input_key(&in, "KeyQ", false, false);
+    }
+    struct input_event batch[63];
+    CHECK(input_take(&in, batch, 63) == 63);
+    CHECK(batch[0].pressed && !batch[1].pressed && batch[62].pressed);
+    CHECK(input_take(&in, batch, 63) == 37);
+    CHECK(!batch[0].pressed && !batch[36].pressed);
+    CHECK(input_take(&in, batch, 63) == 0);
 }
 
 static int parse(const char *line, struct control_msg *msg)
@@ -423,12 +480,25 @@ static long now_ms(void)
     return t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-static int spawn(struct child *c, const char *program, const char *const *extra)
+/* A fresh directory for a child, and the socket path in it. */
+static int child_dir(struct child *c)
 {
     strcpy(c->dir, "/tmp/romacs-doom-test.XXXXXX");
     if (!mkdtemp(c->dir))
         return -1;
     snprintf(c->path, sizeof c->path, "%s/frames.sock", c->dir);
+    return 0;
+}
+
+static int child_start(struct child *c, const char *program, const char *const *extra);
+
+static int spawn(struct child *c, const char *program, const char *const *extra)
+{
+    return child_dir(c) < 0 ? -1 : child_start(c, program, extra);
+}
+
+static int child_start(struct child *c, const char *program, const char *const *extra)
+{
     int in[2], out[2];
     if (pipe2(in, O_CLOEXEC) < 0 || pipe2(out, O_CLOEXEC) < 0)
         return -1;
@@ -517,6 +587,19 @@ static int connect_to(const char *path)
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
     strcpy(addr.sun_path, path);
     if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* A listening socket at PATH, or -1. */
+static int listen_at(const char *path)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    strcpy(addr.sun_path, path);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0 || listen(fd, 1) < 0) {
         close(fd);
         return -1;
     }
@@ -777,6 +860,58 @@ static void test_exit_paths(const char *program)
         cleanup_child(&c);
     }
 
+    /* DOOM-06: a live listener's socket is refused and left alone. */
+    CHECK(child_dir(&c) == 0);
+    int other = listen_at(c.path);
+    CHECK(other >= 0);
+    CHECK(child_start(&c, program, args) == 0);
+    CHECK(read_out(&c, line, sizeof line, 3000, 1) == 0);
+    CHECK(reap(&c, 3000) == 1);
+    int probe = connect_to(c.path);
+    CHECK(probe >= 0); /* still the other listener's */
+    if (probe >= 0)
+        close(probe);
+    close(other);
+    cleanup_child(&c);
+
+    /* A dead listener's socket is stale: replaced. */
+    CHECK(child_dir(&c) == 0);
+    other = listen_at(c.path);
+    close(other);
+    CHECK(stat(c.path, &st) == 0 && S_ISSOCK(st.st_mode));
+    CHECK(child_start(&c, program, args) == 0);
+    if (peer_connect(&p, &c) == 0) {
+        close(p.fd);
+        munmap((void *)p.region, p.size);
+    }
+    CHECK(reap(&c, 3000) == 0);
+    cleanup_child(&c);
+
+    /* Not a socket: refused, untouched. */
+    CHECK(child_dir(&c) == 0);
+    FILE *plain = fopen(c.path, "w");
+    if (plain) {
+        fputs("mine", plain);
+        fclose(plain);
+    }
+    CHECK(child_start(&c, program, args) == 0);
+    CHECK(reap(&c, 3000) == 1);
+    CHECK(stat(c.path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 4);
+    cleanup_child(&c);
+
+    /* A socket that took our path's place is not ours to remove. */
+    CHECK(spawn(&c, program, args) == 0);
+    read_out(&c, line, sizeof line, 3000, 1);
+    unlink(c.path);
+    other = listen_at(c.path);
+    CHECK(other >= 0);
+    close(c.in);
+    c.in = -1;
+    CHECK(reap(&c, 3000) == 0);
+    CHECK(stat(c.path, &st) == 0 && S_ISSOCK(st.st_mode));
+    close(other);
+    cleanup_child(&c);
+
     /* No socket path: usage, status 2. */
     c.dir[0] = '\0';
     pid_t pid = fork();
@@ -847,6 +982,52 @@ out:
     cleanup_child(&c);
 }
 
+/* Send CODE's press and release. */
+static void tap(struct child *c, const char *code)
+{
+    char lines[256];
+    snprintf(lines, sizeof lines,
+             "{\"type\":\"key\",\"code\":\"%s\",\"pressed\":true}\n"
+             "{\"type\":\"key\",\"code\":\"%s\",\"pressed\":false}\n",
+             code, code);
+    CHECK(send_line(c, lines) == 0);
+}
+
+/* Paint and acknowledge for MS milliseconds. */
+static void play(struct peer *p, int ms)
+{
+    struct shm_paint paint;
+    long end = now_ms() + ms;
+    while (now_ms() < end && peer_paint(p, &paint, 500) == 1)
+        peer_ack(p, paint.seq);
+}
+
+/* DOOM-07: the game's own quit ends the process.  doomgeneric's I_Quit
+ * runs the exit hooks and returns; after a normal game Doom's D_Endoom
+ * hook happens to exit, but under -testcontrols it returns, so only our
+ * hook can end the process.  There F10 calls I_Quit straight away, as the
+ * menu's "Quit Game? y" does. */
+static void test_doom_menu_quit(const char *program)
+{
+    char buf[512];
+    const char *wad = find_wad(buf, sizeof buf);
+    if (!wad)
+        return;
+    const char *args[] = { "-iwad", wad, "-testcontrols", NULL };
+    struct child c;
+    struct peer p;
+    CHECK(spawn(&c, program, args) == 0);
+    if (peer_connect(&p, &c) == 0) {
+        play(&p, 1000);
+        tap(&c, "F10");
+        play(&p, 300);
+        CHECK(reap(&c, 3000) == 0);
+        munmap((void *)p.region, p.size);
+        close(p.fd);
+    }
+    cleanup_child(&c);
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -864,6 +1045,7 @@ int main(int argc, char **argv)
         test_pattern_end_to_end(program);
         test_exit_paths(program);
         test_doom_end_to_end(program);
+        test_doom_menu_quit(program);
         free(program);
     } else {
         printf("skipped: end-to-end (no program given, or not found)\n");

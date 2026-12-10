@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include <sys/un.h>
 
 #include "channel.h"
@@ -31,7 +32,9 @@ struct frames {
     int listen_fd;
     int conn_fd;
     char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
-    bool path_bound;
+    bool path_bound;     /* PATH is our socket: dev and ino say which */
+    dev_t path_dev;
+    ino_t path_ino;
 
     uint32_t width, height;
     int memfd;
@@ -41,15 +44,16 @@ struct frames {
     uint64_t record_seq;     /* our next record's seq; the hello is 0 */
     uint64_t paint_seq;      /* the last SHM_PAINT seq sent */
     bool in_flight;          /* a paint is not yet acknowledged */
-    int in_flight_slot;
     bool staged;             /* a frame waits in the free slot */
     int free_slot;           /* the slot a new frame is written to */
 
     struct decoder decoder;
 };
 
-/* Listen on PATH (stale socket removed, mode 0600) and make the region for
- * WIDTH x HEIGHT frames.  0, or -1 with a message on stderr. */
+/* Listen on PATH (mode 0600) and make the region for WIDTH x HEIGHT
+ * frames.  A socket left at PATH by a dead listener is replaced; a live
+ * listener's, or anything not a socket, is left alone and refused.
+ * 0, or -1 with a message on stderr. */
 int frames_open(struct frames *frames, const char *path, uint32_t width, uint32_t height);
 
 /* The descriptor to poll for input, or -1 once closed. */

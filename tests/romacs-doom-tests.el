@@ -69,58 +69,161 @@
       (accept-process-output nil 0.05))
     (funcall predicate)))
 
+(defvar romacs-doom-tests--log nil
+  "What the stubs saw: (connect PATH), (bind STREAM PRODUCER), (destroy
+ID), (detach STREAM), and (send BUFFER-NAME LINE) for each control line.")
+
+(defun romacs-doom-tests--seen (entry)
+  "Whether ENTRY is in `romacs-doom-tests--log'."
+  (member entry romacs-doom-tests--log))
+
+(defun romacs-doom-tests--sent (buffer-name)
+  "The control lines sent to BUFFER-NAME's game, oldest first."
+  (let (lines)
+    (dolist (entry romacs-doom-tests--log)
+      (when (and (eq (car entry) 'send) (equal (nth 1 entry) buffer-name))
+        (push (nth 2 entry) lines)))
+    lines))
+
+(defmacro romacs-doom-tests--with-game (&rest body)
+  "Run BODY with a game started in *Doom* against stubbed surfaces.
+The real program runs in --test-pattern mode, needing no WAD."
+  (declare (indent 0))
+  `(let* ((romacs-doom-tests--log nil)
+          (data (make-temp-file "romacs-doom-data-" t))
+          (romacs-doom-program romacs-doom-tests--program)
+          (romacs-doom-data-directory data)
+          (romacs-doom-wad null-device)
+          (romacs-doom-extra-arguments '("--test-pattern"))
+          (romacs-key-edge-events nil)
+          (send (symbol-function 'process-send-string)))
+     (cl-letf (((symbol-function 'romacs-surface-connect-stream)
+                (lambda (path) (push (list 'connect path) romacs-doom-tests--log) 'stream))
+               ((symbol-function 'romacs-surface-bind)
+                (lambda (stream producer)
+                  (push (list 'bind stream producer) romacs-doom-tests--log) 17))
+               ((symbol-function 'romacs-surface-destroy)
+                (lambda (id) (push (list 'destroy id) romacs-doom-tests--log) t))
+               ((symbol-function 'romacs-surface-detach-stream)
+                (lambda (stream) (push (list 'detach stream) romacs-doom-tests--log) t))
+               ((symbol-function 'process-send-string)
+                (lambda (process string)
+                  (let ((buffer (process-get process 'romacs-doom-buffer)))
+                    (when buffer
+                      (push (list 'send (buffer-name buffer) string) romacs-doom-tests--log)))
+                  (funcall send process string))))
+       (unwind-protect
+           (progn
+             (romacs-doom)
+             (should (romacs-doom-tests--wait
+                      (lambda () (romacs-doom-tests--seen '(bind stream 1)))))
+             ,@body)
+         (when (get-buffer "*Doom*")
+           (kill-buffer "*Doom*"))
+         (delete-directory data t)))))
+
+(defun romacs-doom-tests--game ()
+  "The process and socket directory of the game in *Doom*."
+  (with-current-buffer "*Doom*"
+    (list romacs-doom--process romacs-doom--socket-dir)))
+
+(defun romacs-doom-tests--check-freed (process socket-dir)
+  "Check the game PROCESS ended cleanly and freed its surface and SOCKET-DIR."
+  (should (romacs-doom-tests--seen '(destroy 17)))
+  (should (romacs-doom-tests--seen '(detach stream)))
+  (should-not (file-exists-p socket-dir))
+  (should (romacs-doom-tests--wait (lambda () (not (process-live-p process)))))
+  (should (eq (process-exit-status process) 0)))
+
 (ert-deftest romacs-doom-lifecycle ()
   "Start the real program, show it, route keys, and clean up on kill."
   (skip-unless (file-executable-p romacs-doom-tests--program))
-  (let* ((connected nil) (bound nil) (destroyed nil) (detached nil)
-         (data (make-temp-file "romacs-doom-data-" t))
-         (romacs-doom-program romacs-doom-tests--program)
-         (romacs-doom-data-directory data)
-         (romacs-doom-wad null-device)
-         (romacs-doom-extra-arguments '("--test-pattern"))
-         (romacs-key-edge-events nil)
-         process socket-dir)
-    (cl-letf (((symbol-function 'romacs-surface-connect-stream)
-               (lambda (path) (setq connected path) 'stream))
-              ((symbol-function 'romacs-surface-bind)
-               (lambda (stream producer)
-                 (setq bound (list stream producer)) 17))
-              ((symbol-function 'romacs-surface-destroy)
-               (lambda (id) (setq destroyed id) t))
-              ((symbol-function 'romacs-surface-detach-stream)
-               (lambda (stream) (setq detached stream))))
+  (romacs-doom-tests--with-game
+    (pcase-let ((`(,process ,socket-dir) (romacs-doom-tests--game)))
+      (with-current-buffer "*Doom*"
+        (should (process-live-p process))
+        (should (romacs-doom-tests--seen
+                 (list 'connect (expand-file-name "frames.sock" socket-dir))))
+        (should (equal (get-text-property (point-min) 'display)
+                       '(surface :id 17 :width 640 :height 400)))
+        (should (equal romacs-doom--status "running"))
+        (set-window-buffer (selected-window) (current-buffer))
+        (romacs-doom-key-edge '(romacs-key-edge "KeyW" t nil nil))
+        (romacs-doom-key-edge '(romacs-key-edge "KeyW" nil nil nil))
+        (romacs-doom-key-edge '(romacs-key-edge reset)))
+      (should (equal (romacs-doom-tests--sent "*Doom*")
+                     '("{\"type\":\"key\",\"code\":\"KeyW\",\"pressed\":true,\"repeat\":false}\n"
+                       "{\"type\":\"key\",\"code\":\"KeyW\",\"pressed\":false,\"repeat\":false}\n"
+                       "{\"type\":\"reset\"}\n")))
+      (accept-process-output nil 0.2)
+      (should (process-live-p process))
+      (kill-buffer "*Doom*")
+      (romacs-doom-tests--check-freed process socket-dir))))
+
+(ert-deftest romacs-doom-switching-buffers-releases-keys ()
+  "DOOM-02: a game whose window shows another buffer gets a reset."
+  (skip-unless (file-executable-p romacs-doom-tests--program))
+  (romacs-doom-tests--with-game
+    (let ((other (get-buffer-create " *romacs-doom-test other*")))
       (unwind-protect
           (progn
-            (romacs-doom)
-            (with-current-buffer "*Doom*"
-              (setq process romacs-doom--process
-                    socket-dir romacs-doom--socket-dir)
-              (should (process-live-p process))
-              (should (romacs-doom-tests--wait (lambda () bound)))
-              (should (equal connected (expand-file-name "frames.sock" socket-dir)))
-              (should (equal bound '(stream 1)))
-              (should (equal (get-text-property (point-min) 'display)
-                             '(surface :id 17 :width 640 :height 400)))
-              (should (equal romacs-doom--status "running"))
-              ;; Key edges reach the game without disturbing it.
-              (let ((window (selected-window)))
-                (set-window-buffer window (current-buffer))
-                (romacs-doom-key-edge '(romacs-key-edge "KeyW" t nil nil))
-                (romacs-doom-key-edge '(romacs-key-edge "KeyW" nil nil nil))
-                (romacs-doom-key-edge '(romacs-key-edge reset)))
-              (accept-process-output nil 0.2)
-              (should (process-live-p process)))
-            (kill-buffer "*Doom*")
-            (should (equal destroyed 17))
-            (should (eq detached 'stream))
-            (should-not (file-exists-p socket-dir))
-            (should (romacs-doom-tests--wait (lambda () (not (process-live-p process)))))
-            (should (eq (process-exit-status process) 0)))
-        (when (get-buffer "*Doom*")
-          (kill-buffer "*Doom*"))
-        (when (and process (process-live-p process))
-          (delete-process process))
-        (delete-directory data t)))))
+            (set-window-buffer (selected-window) "*Doom*")
+            (romacs-doom-key-edge '(romacs-key-edge "KeyW" t nil nil))
+            (should (memq #'romacs-doom--track-focus
+                          (default-value 'window-buffer-change-functions)))
+            (set-window-buffer (selected-window) other)
+            (romacs-doom--track-focus)
+            (should (equal (car (last (romacs-doom-tests--sent "*Doom*")))
+                           "{\"type\":\"reset\"}\n"))
+            ;; Edges in the other buffer no longer reach the game.
+            (let ((sent (length (romacs-doom-tests--sent "*Doom*"))))
+              (romacs-doom-key-edge '(romacs-key-edge "KeyW" nil nil nil))
+              (should (= sent (length (romacs-doom-tests--sent "*Doom*"))))))
+        (kill-buffer other)))))
+
+(ert-deftest romacs-doom-mode-change-frees-the-game ()
+  "DOOM-05: leaving `romacs-doom-mode' frees what the buffer held."
+  (skip-unless (file-executable-p romacs-doom-tests--program))
+  (romacs-doom-tests--with-game
+    (pcase-let ((`(,process ,socket-dir) (romacs-doom-tests--game)))
+      (with-current-buffer "*Doom*"
+        (fundamental-mode))
+      (romacs-doom-tests--check-freed process socket-dir)
+      (should-not (eq (lookup-key special-event-map [romacs-key-edge])
+                      #'romacs-doom-key-edge)))))
+
+(defvar romacs-doom-tests--delegated nil
+  "Events `romacs-doom-tests--other-handler' received.")
+
+(defun romacs-doom-tests--other-handler (event)
+  "A key-edge handler of another package: record EVENT."
+  (interactive "e")
+  (push event romacs-doom-tests--delegated))
+
+(ert-deftest romacs-doom-keeps-another-key-edge-handler ()
+  "DOOM-01: Doom passes on edges it does not take, and rebinds the
+handler it replaced when its last buffer goes."
+  (let ((saved (lookup-key special-event-map [romacs-key-edge]))
+        (romacs-doom-tests--delegated nil))
+    (unwind-protect
+        (progn
+          (define-key special-event-map [romacs-key-edge] #'romacs-doom-tests--other-handler)
+          (let ((one (generate-new-buffer "doom one"))
+                (two (generate-new-buffer "doom two")))
+            (with-current-buffer one (romacs-doom-mode))
+            (with-current-buffer two (romacs-doom-mode))
+            (should (eq (lookup-key special-event-map [romacs-key-edge]) #'romacs-doom-key-edge))
+            ;; No game is shown: the edge goes to the other handler.
+            (with-temp-buffer
+              (set-window-buffer (selected-window) (current-buffer))
+              (romacs-doom-key-edge '(romacs-key-edge "KeyX" t nil nil)))
+            (should (equal romacs-doom-tests--delegated '((romacs-key-edge "KeyX" t nil nil))))
+            (kill-buffer one)
+            (should (eq (lookup-key special-event-map [romacs-key-edge]) #'romacs-doom-key-edge))
+            (kill-buffer two)
+            (should (eq (lookup-key special-event-map [romacs-key-edge])
+                        #'romacs-doom-tests--other-handler))))
+      (define-key special-event-map [romacs-key-edge] saved))))
 
 (provide 'romacs-doom-tests)
 ;;; romacs-doom-tests.el ends here

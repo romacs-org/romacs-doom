@@ -220,41 +220,74 @@ EVENT is (romacs-key-edge CODE PRESSED REPEAT MODS), or
        (pressed . ,(if pressed t :false))
        (repeat . ,(if repeat t :false))))))
 
-(defun romacs-doom-key-edge (event)
-  "Send key-edge EVENT to the game shown in the selected window, if any."
-  (interactive "e")
-  (when-let* ((message (romacs-doom--edge-message event)))
-    (romacs-doom--send (window-buffer (selected-window)) message)))
+(defvar romacs-doom--previous-key-edge-handler nil
+  "What `special-event-map' bound `romacs-key-edge' to before Doom did.
+Key edges no game takes go to it, and it is bound again when the last
+Doom buffer goes.")
 
-(defun romacs-doom--release-all ()
-  "Release every key held in every running game."
-  (dolist (buffer (buffer-list))
-    (when (romacs-doom--live-p buffer)
-      (romacs-doom--send buffer '((type . "reset"))))))
+(defvar romacs-doom--focused nil
+  "The Doom buffer whose game last had the keyboard, or nil.")
+
+(defun romacs-doom--delegate (event)
+  "Give key-edge EVENT to the handler Doom's replaced, if there is one."
+  (let ((previous romacs-doom--previous-key-edge-handler))
+    (when (commandp previous)
+      (let ((last-input-event event))
+        (call-interactively previous nil (vector event))))))
+
+(defun romacs-doom-key-edge (event)
+  "Send key-edge EVENT to the game shown in the selected window.
+When no game is shown there, EVENT goes to the handler that was bound
+before Doom's."
+  (interactive "e")
+  (let ((buffer (window-buffer (selected-window))))
+    (if (not (romacs-doom--live-p buffer))
+        (romacs-doom--delegate event)
+      (romacs-doom--track-focus)
+      (when-let* ((message (romacs-doom--edge-message event)))
+        (romacs-doom--send buffer message)))))
+
+(defun romacs-doom--track-focus (&rest _)
+  "Release the keys held in a game that lost the keyboard.
+It lost it when its window was deselected or came to show another
+buffer: the game then hears no more releases, so nothing may stay held."
+  (let* ((shown (window-buffer (selected-window)))
+         (target (and (romacs-doom--live-p shown) shown)))
+    (unless (eq target romacs-doom--focused)
+      (when romacs-doom--focused
+        (romacs-doom--send romacs-doom--focused '((type . "reset"))))
+      (setq romacs-doom--focused target))))
 
 (defun romacs-doom--focus-changed ()
-  "Release held keys when the frame loses focus."
+  "Release the keys held in the focused game when the frame loses focus."
   (unless (frame-focus-state)
-    (romacs-doom--release-all)))
-
-(defun romacs-doom--window-deselected (window)
-  "Release held keys when WINDOW, showing a game, is no longer selected."
-  (unless (eq window (selected-window))
-    (romacs-doom--send (window-buffer window) '((type . "reset")))))
+    (when romacs-doom--focused
+      (romacs-doom--send romacs-doom--focused '((type . "reset"))))
+    (setq romacs-doom--focused nil)))
 
 (defun romacs-doom--install-handlers ()
-  "Route key edges and focus loss to running games."
-  (define-key special-event-map [romacs-key-edge] #'romacs-doom-key-edge)
+  "Route key edges and the loss of the keyboard to running games."
+  (let ((current (lookup-key special-event-map [romacs-key-edge])))
+    (unless (eq current #'romacs-doom-key-edge)
+      (setq romacs-doom--previous-key-edge-handler current)
+      (define-key special-event-map [romacs-key-edge] #'romacs-doom-key-edge)))
+  (add-hook 'window-buffer-change-functions #'romacs-doom--track-focus)
+  (add-hook 'window-selection-change-functions #'romacs-doom--track-focus)
   (add-function :after after-focus-change-function #'romacs-doom--focus-changed))
 
 (defun romacs-doom--uninstall-handlers ()
-  "Undo `romacs-doom--install-handlers' once no game is left."
+  "Undo `romacs-doom--install-handlers' once no Doom buffer is left."
   (unless (seq-some (lambda (buffer)
                       (and (not (eq buffer (current-buffer)))
                            (eq (buffer-local-value 'major-mode buffer) 'romacs-doom-mode)))
                     (buffer-list))
+    ;; Bind back what Doom replaced, unless another took the key since.
     (when (eq (lookup-key special-event-map [romacs-key-edge]) #'romacs-doom-key-edge)
-      (define-key special-event-map [romacs-key-edge] nil))
+      (define-key special-event-map [romacs-key-edge] romacs-doom--previous-key-edge-handler))
+    (setq romacs-doom--previous-key-edge-handler nil
+          romacs-doom--focused nil)
+    (remove-hook 'window-buffer-change-functions #'romacs-doom--track-focus)
+    (remove-hook 'window-selection-change-functions #'romacs-doom--track-focus)
     (remove-function after-focus-change-function #'romacs-doom--focus-changed)))
 
 (defvar romacs-doom-mode-map
@@ -297,8 +330,8 @@ M-x and C-g work as usual.
   (setq-local cursor-type nil)
   (setq-local header-line-format '(:eval (romacs-doom--header-line)))
   (setq-local mode-line-process '(":" romacs-doom--status))
-  (add-hook 'window-selection-change-functions #'romacs-doom--window-deselected nil t)
   (add-hook 'kill-buffer-hook #'romacs-doom--teardown nil t)
+  (add-hook 'change-major-mode-hook #'romacs-doom--teardown nil t)
   (romacs-doom--install-handlers))
 
 (defun romacs-doom--show (buffer width height)
@@ -382,10 +415,18 @@ later is killed."
                                (delete-process process))))))))
 
 (defun romacs-doom--teardown ()
-  "Free everything the current Doom buffer holds; for `kill-buffer-hook'."
-  (let ((buffer (current-buffer)))
+  "Free everything the current Doom buffer holds.
+For `kill-buffer-hook' and `change-major-mode-hook': the game is asked to
+quit and its process no longer reports to this buffer."
+  (let ((buffer (current-buffer))
+        (process romacs-doom--process))
     (romacs-doom--stop buffer)
+    (when process
+      (process-put process 'romacs-doom-buffer nil))
+    (setq romacs-doom--process nil)
     (romacs-doom--release buffer)
+    (when (eq romacs-doom--focused buffer)
+      (setq romacs-doom--focused nil))
     (romacs-doom--uninstall-handlers)))
 
 (defun romacs-doom--start (buffer program wad)

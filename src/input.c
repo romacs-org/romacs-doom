@@ -10,13 +10,16 @@ void input_init(struct input *input)
     memset(input, 0, sizeof *input);
 }
 
+/* Room is kept for the release of every held key, so a release always
+ * fits: count + held_count <= INPUT_QUEUE throughout.  A down edge goes
+ * only while that stays true after it. */
+static bool room_for_down(const struct input *input)
+{
+    return input->count + input->held_count + 2 <= INPUT_QUEUE;
+}
+
 static void post(struct input *input, bool pressed, const struct keymap_entry *entry)
 {
-    if (input->count == INPUT_QUEUE) {
-        /* Full: drop the oldest edge rather than the newest. */
-        input->head = (input->head + 1) % INPUT_QUEUE;
-        input->count--;
-    }
     struct input_event *event = &input->queue[(input->head + input->count) % INPUT_QUEUE];
     event->pressed = pressed;
     event->key = entry->key;
@@ -35,6 +38,7 @@ static bool key_held_elsewhere(const struct input *input, int index)
 static void release(struct input *input, int index)
 {
     input->held[index] = false;
+    input->held_count--;
     if (!key_held_elsewhere(input, index))
         post(input, false, &keymap_table[index]);
 }
@@ -44,13 +48,22 @@ int input_key(struct input *input, const char *code, bool pressed, bool repeat)
     int index = keymap_lookup(code);
     if (index < 0)
         return -1;
-    if (pressed) {
-        if (!repeat)
-            input->held[index] = true;
-        post(input, true, &keymap_table[index]);
-    } else if (input->held[index]) {
-        release(input, index);
+    if (!pressed) {
+        if (input->held[index])
+            release(input, index);
+        return 0;
     }
+    /* A repeat of a key not held belongs to a press a reset already
+     * released: Doom must not see it go down again without a press. */
+    if (repeat && !input->held[index])
+        return 0;
+    if (!room_for_down(input))
+        return 0;
+    if (!input->held[index]) {
+        input->held[index] = true;
+        input->held_count++;
+    }
+    post(input, true, &keymap_table[index]);
     return 0;
 }
 
@@ -69,4 +82,12 @@ bool input_pop(struct input *input, struct input_event *event)
     input->head = (input->head + 1) % INPUT_QUEUE;
     input->count--;
     return true;
+}
+
+int input_take(struct input *input, struct input_event *out, int max)
+{
+    int taken = 0;
+    while (taken < max && input_pop(input, &out[taken]))
+        taken++;
+    return taken;
 }

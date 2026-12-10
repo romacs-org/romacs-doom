@@ -74,8 +74,11 @@ saves there.
 | `C-c C-q` | end the game |
 
 Every letter also types itself, so the cheats work. `C-x`, `M-x` and `C-g`
-keep their usual meaning. When the window loses focus, every held key is
-released.
+keep their usual meaning. Every held key is released when the game loses
+the keyboard: when its window shows another buffer or is deselected, or when
+the frame loses focus. Key edges that arrive while no game is shown go to
+whatever handled `romacs-key-edge` before Doom did. That handler is bound
+again when the last Doom buffer goes.
 
 ## How it works
 
@@ -97,16 +100,20 @@ stderr. The program then reads these lines:
 {"type":"quit"}
 ```
 
-`code` is a W3C `KeyboardEvent.code`. A repeat press sends another key-down
-but does not change which keys are held. `reset` releases exactly the keys
-that are held. Malformed lines, and lines over 1 KiB, are reported on stderr
+`code` is a W3C `KeyboardEvent.code`. A repeat of a held key sends another
+key-down. A repeat of a key that isn't held, for example after a `reset`, is
+dropped. `reset` releases exactly the keys that are held. The input queue
+always keeps room for those releases, and Doom gets at most 63 events a tic
+(its event ring holds 63), so no release is ever lost. Malformed lines, and lines over 1 KiB, are reported on stderr
 and ignored.
 
 ### Frame socket: romacs-record, surface-frames v1
 
 `--frame-socket PATH` is a private `AF_UNIX` stream socket with mode 0600. A
-stale socket at that path is removed first. The program accepts a single
-connection, then unlinks the path.
+socket left at PATH by a dead listener is replaced. A live listener's socket,
+or anything that isn't a socket, is left alone, and the program exits with
+status 1. The program accepts a single connection, then unlinks the path, but
+only if the file there is still the socket it bound.
 
 - **Header.** `seq u64le, class u16le, kind u16le, len u32le`. Strings are a
   `u32le` length followed by UTF-8.
@@ -138,12 +145,13 @@ these:
 
 - end of stdin;
 - the frame socket closing;
-- `quit`;
+- `quit`, or the game's own Quit (F10, then y);
 - SIGTERM, SIGINT or SIGHUP;
 - a peer that fails the hello.
 
-SIGPIPE is ignored. On the Lisp side, killing the buffer sends `quit`, closes
-stdin, and kills the process if it is still running after 2 s. It also frees
+SIGPIPE is ignored. On the Lisp side, killing the buffer or changing its major
+mode sends `quit`, closes stdin, and kills the process if it is still running
+after 2 s. It also frees
 the surface and the stream, and deletes the private socket directory under
 `$XDG_RUNTIME_DIR`. The process sentinel reports an exit in the header line.
 
