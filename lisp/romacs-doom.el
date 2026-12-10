@@ -137,19 +137,19 @@ romacs-game-doom repository, put a WAD in %s, or set `romacs-doom-wad'"
 
 ;;;; Romacs surfaces
 ;;
-;; The only calls into Romacs's external surface machinery.  Their
-;; contract, as this file uses it:
+;; The only calls into Romacs's external surface machinery
+;; (crates/romacs-vm/src/prims/surface.rs):
 ;;   (romacs-surface-connect-stream PATH) => STREAM: connect to the
-;;     surface-frames producer listening on PATH, and acknowledge its paints.
-;;   (romacs-surface-bind STREAM PRODUCER WIDTH HEIGHT) => surface ID: show
-;;     PRODUCER's paints on STREAM as a WIDTH x HEIGHT surface.
+;;     surface-frames producer listening on PATH; Romacs acks its paints.
+;;   (romacs-surface-bind STREAM PRODUCER) => a fresh surface ID that
+;;     PRODUCER's paints on STREAM draw as, or nil without a display.
 ;;   (romacs-surface-detach-stream STREAM): close STREAM.
-;;   (romacs-surface-destroy ID): free surface ID.
+;;   (romacs-surface-destroy ID): free surface ID, unbinding its producer.
 
-(declare-function romacs-surface-connect-stream "ext:romacs-surface-frames" (path))
-(declare-function romacs-surface-bind "ext:romacs-surface-frames" (stream producer width height))
-(declare-function romacs-surface-detach-stream "ext:romacs-surface-frames" (stream))
-(declare-function romacs-surface-destroy "crates/romacs-vm/src/prims/model.rs" (id))
+(declare-function romacs-surface-connect-stream "crates/romacs-vm/src/prims/surface.rs" (path))
+(declare-function romacs-surface-bind "crates/romacs-vm/src/prims/surface.rs" (stream producer))
+(declare-function romacs-surface-detach-stream "crates/romacs-vm/src/prims/surface.rs" (stream))
+(declare-function romacs-surface-destroy "crates/romacs-vm/src/prims/surface.rs" (id))
 
 (defconst romacs-doom--producer 1
   "The producer id romacs-game-doom paints as.")
@@ -162,12 +162,12 @@ romacs-game-doom repository, put a WAD in %s, or set `romacs-doom-wad'"
        (fboundp 'romacs-surface-destroy)
        (boundp 'romacs-key-edge-events)))
 
-(defun romacs-doom--surface-open (path width height)
-  "Connect to the frames on PATH; return (STREAM . SURFACE-ID).
-WIDTH and HEIGHT are the frames' size in pixels."
+(defun romacs-doom--surface-open (path)
+  "Connect to the frames on PATH; return (STREAM . SURFACE-ID)."
   (let ((stream (romacs-surface-connect-stream path)))
     (condition-case err
-        (cons stream (romacs-surface-bind stream romacs-doom--producer width height))
+        (cons stream (or (romacs-surface-bind stream romacs-doom--producer)
+                         (error "No display to show the game on")))
       (error (romacs-surface-detach-stream stream)
              (signal (car err) (cdr err))))))
 
@@ -305,7 +305,7 @@ M-x and C-g work as usual.
   "Connect BUFFER's game frames, WIDTH x HEIGHT pixels, and show them."
   (with-current-buffer buffer
     (let* ((opened (romacs-doom--surface-open
-                    (expand-file-name "frames.sock" romacs-doom--socket-dir) width height))
+                    (expand-file-name "frames.sock" romacs-doom--socket-dir)))
            (inhibit-read-only t))
       (setq romacs-doom--stream (car opened)
             romacs-doom--surface (cdr opened))
@@ -340,30 +340,23 @@ M-x and C-g work as usual.
             (unless (string-empty-p line)
               (romacs-doom--on-line buffer line))))))))
 
-(defun romacs-doom--stderr-tail (process)
-  "The last line PROCESS wrote on stderr, or nil."
-  (when-let* ((buffer (process-get process 'romacs-doom-stderr))
-              ((buffer-live-p buffer)))
-    (with-current-buffer buffer
-      (let ((text (string-trim (buffer-string))))
-        (unless (string-empty-p text)
-          (car (last (split-string text "\n"))))))))
-
 (defun romacs-doom--sentinel (process _event)
-  "Report the end of PROCESS and free what its buffer held."
+  "Report the end of PROCESS and free what its buffer held.
+After a failure the game's stderr is kept, in a buffer the status names."
   (unless (process-live-p process)
     (let ((buffer (process-get process 'romacs-doom-buffer))
           (code (process-exit-status process))
-          (tail (romacs-doom--stderr-tail process)))
+          (log (process-get process 'romacs-doom-stderr)))
+      (when (buffer-live-p log)
+        (if (zerop code)
+            (kill-buffer log)
+          (with-current-buffer log
+            (rename-buffer "*Doom log*" t)
+            (setq log (buffer-name)))))
       (when (buffer-live-p buffer)
-        (with-current-buffer buffer
-          (romacs-doom--release buffer)
-          (romacs-doom--set-status
-           buffer (if (zerop code) "ended"
-                    (format "exited %d%s" code (if tail (concat ": " tail) ""))))))
-      (when-let* ((stderr (process-get process 'romacs-doom-stderr)))
-        (when (buffer-live-p stderr)
-          (kill-buffer stderr))))))
+        (romacs-doom--release buffer)
+        (romacs-doom--set-status
+         buffer (if (zerop code) "ended" (format "exited %d, see %s" code log)))))))
 
 (defun romacs-doom--release (buffer)
   "Free BUFFER's surface, stream and socket directory."

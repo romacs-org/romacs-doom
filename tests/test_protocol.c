@@ -99,6 +99,20 @@ static void test_hello_golden(void)
     bad[30] = 6; /* the class is not 5 */
     CHECK(wire_hello_check(bad, sizeof bad, &why) < 0 && strstr(why, "does not list"));
     CHECK(wire_hello_check(want, sizeof want - 3, &why) < 0 && strstr(why, "truncated"));
+
+    /* Romacs's display lists browser-frames (4) before surface-frames. */
+    uint8_t two[128];
+    size_t at = 28;
+    memcpy(two, want, at);
+    wire_put_u16(two + at, 2);
+    at += 2;
+    const uint8_t browser[] = { 4, 0, 6, 0, 6, 0, 14, 0, 0, 0, 'b', 'r', 'o', 'w', 's', 'e', 'r',
+                                '-', 'f', 'r', 'a', 'm', 'e', 's' };
+    memcpy(two + at, browser, sizeof browser);
+    at += sizeof browser;
+    memcpy(two + at, want + 30, sizeof want - 30);
+    at += sizeof want - 30;
+    CHECK(wire_hello_check(two, at, &why) == 0);
 }
 
 static void test_payloads(void)
@@ -521,7 +535,9 @@ struct peer {
     struct decoder d;
     const uint8_t *region;
     uint64_t size;
-    uint64_t seq;
+    uint64_t seq;       /* our next record seq */
+    uint64_t their_seq; /* the producer's last record seq */
+    int seq_ok;         /* its record seqs went 0, 1, 2, ... */
 };
 
 static int peer_connect(struct peer *p, struct child *c)
@@ -545,6 +561,7 @@ static int peer_connect(struct peer *p, struct child *c)
     size_t len = wire_hello_encode((uint32_t)getpid(), hello, sizeof hello);
     CHECK(channel_send_record(p->fd, 0, CLASS_HELLO, KIND_HELLO, hello, (uint32_t)len, -1) == 0);
     p->seq = 1;
+    p->seq_ok = 1;
 
     struct wire_header h;
     uint8_t body[256];
@@ -556,6 +573,7 @@ static int peer_connect(struct peer *p, struct child *c)
     CHECK(read_record(p->fd, &p->d, &h, body, sizeof body, fds, &nfds, 3000) == 1);
     struct region_map map = { 0, 0 };
     CHECK(h.seq == 1 && h.class_id == CLASS_SURFACE_FRAMES && h.kind == KIND_REGION_MAP);
+    p->their_seq = 1;
     CHECK(wire_region_map_decode(body, h.len, &map) == 0 && map.region_id == 1 && map.size == 2 * SLOT);
     CHECK(nfds == 1);
     if (nfds != 1)
@@ -585,6 +603,7 @@ static int peer_paint(struct peer *p, struct shm_paint *paint, int timeout_ms)
         int r = read_record(p->fd, &p->d, &h, body, sizeof body, NULL, NULL, (int)left);
         if (r <= 0)
             return r;
+        p->seq_ok &= h.seq == ++p->their_seq;
         if (h.class_id == CLASS_SURFACE_FRAMES && h.kind == KIND_SHM_PAINT)
             return wire_shm_paint_decode(body, h.len, paint) == 0 ? 1 : -1;
     }
@@ -654,6 +673,7 @@ static void test_pattern_end_to_end(const char *program)
     CHECK(send_line(&c, "{\"type\":\"reset\"}\nnot json\n") == 0);
     CHECK((pixel(&p, &last, cx, cy) & 0xffffffu) != 0xffffffu);
     CHECK(last.seq > b.seq + 5);
+    CHECK(p.seq_ok);
 
     /* Stdout carried the ready line and nothing since. */
     char extra[64];
@@ -734,6 +754,28 @@ static void test_exit_paths(const char *program)
     CHECK(reap(&c, 3000) == 0);
     close(fd);
     cleanup_child(&c);
+
+    /* Doom without a usable IWAD fails at once, on stderr, cleaning up. */
+    static const char *const missing[] = { "-iwad", "/nonexistent/doom.wad", NULL };
+    static const char *const garbage[] = { "-iwad", "/etc/hostname", NULL };
+    const char *const *bad_wads[] = { missing, garbage };
+    for (int i = 0; i < 2; i++) {
+        CHECK(spawn(&c, program, bad_wads[i]) == 0);
+        read_out(&c, line, sizeof line, 3000, 1);
+        CHECK(strstr(line, "\"ready\"") != NULL);
+        int status = reap(&c, 3000);
+        CHECK(status > 0);
+        CHECK(stat(c.path, &st) < 0 && errno == ENOENT);
+        char log[160], text[4096] = "";
+        snprintf(log, sizeof log, "%s/stderr.log", c.dir);
+        FILE *f = fopen(log, "r");
+        size_t n = f ? fread(text, 1, sizeof text - 1, f) : 0;
+        text[n] = '\0';
+        if (f)
+            fclose(f);
+        CHECK(n > 0);
+        cleanup_child(&c);
+    }
 
     /* No socket path: usage, status 2. */
     c.dir[0] = '\0';

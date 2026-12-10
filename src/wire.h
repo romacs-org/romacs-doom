@@ -67,8 +67,8 @@ struct ack {
 
 #define REGION_MAP_LEN 16u
 #define REGION_UNMAP_LEN 8u
-/* 4 x u64 + 4 x u32.  (The design brief's "40 bytes" miscounts its own
- * eight fields.) */
+/* producer, seq, region_id, offset: u64; width, height, stride, format:
+ * u32.  48 bytes, as romacs-record's ShmPaint. */
 #define SHM_PAINT_LEN 48u
 #define ACK_LEN 16u
 

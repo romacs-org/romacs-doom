@@ -28,11 +28,13 @@ int main(int argc, char **argv)
 {
     const char *socket_path = NULL;
     bool test_pattern = false;
-    char **rest = calloc((size_t)argc + 1, sizeof *rest);
+    char **rest = calloc((size_t)argc + 2, sizeof *rest);
     int nrest = 0;
     if (!rest)
         return 1;
     rest[nrest++] = argv[0];
+    /* Errors go to stderr, never to a desktop dialog nobody sees. */
+    rest[nrest++] = "-nogui";
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--frame-socket") == 0 && i + 1 < argc) {
             socket_path = argv[++i];

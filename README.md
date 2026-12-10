@@ -28,6 +28,14 @@ GitHub release and installs it as
 `~/.local/share/romacs-game-doom/freedoom1.wad`. Freedoom is a free IWAD.
 Any Doom IWAD works.
 
+To lint the Lisp, run this, pointing `--root` at a Romacs tree that has
+external surfaces:
+
+```sh
+romacs --batch -l romacs-lint -f romacs-lint-batch --root ROMACS-TREE \
+  lisp/romacs-doom.el tests/romacs-doom-tests.el
+```
+
 `make test-lisp EMACS=romacs` (or a GNU Emacs) runs the Lisp tests. They
 drive the real program through its whole lifecycle, with Romacs's surface
 functions stubbed out.
@@ -160,12 +168,20 @@ the surface and the stream, and deletes the private socket directory under
 "Romacs surfaces" section:
 
 - `(romacs-surface-connect-stream PATH)` returns STREAM.
-- `(romacs-surface-bind STREAM PRODUCER WIDTH HEIGHT)` returns a surface ID.
+- `(romacs-surface-bind STREAM PRODUCER)` returns a surface ID, or nil when
+  there is no display.
 - `(romacs-surface-detach-stream STREAM)`
 - `(romacs-surface-destroy ID)`
+
+These are defined in Romacs's `crates/romacs-vm/src/prims/surface.rs`.
+
+It also relies on key edges, which Romacs does not have yet. The form it
+assumes is:
+
 - `romacs-key-edge-events`, which is buffer-local.
-- `romacs-key-edge` events on `special-event-map`. Their form is
-  `(romacs-key-edge CODE PRESSED REPEAT MODS)`, or `(romacs-key-edge reset)`.
+- `romacs-key-edge` events on `special-event-map`, of the form
+  `(romacs-key-edge CODE PRESSED REPEAT MODS)`, or `(romacs-key-edge reset)`
+  when focus is lost.
 
 If any of these is missing, `M-x romacs-doom` says that this Romacs cannot
 show external surfaces.
