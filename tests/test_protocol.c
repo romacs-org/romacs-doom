@@ -860,31 +860,39 @@ static void test_exit_paths(const char *program)
         cleanup_child(&c);
     }
 
-    /* DOOM-06: a live listener's socket is refused and left alone. */
+    /* DOOM-06: a second instance on the same path is refused, and the
+     * first, untouched, still serves its real peer. */
+    struct child first, second;
+    CHECK(spawn(&first, program, args) == 0);
+    long until = now_ms() + 3000;
+    while (stat(first.path, &st) < 0 && now_ms() < until)
+        usleep(10000);
+    second = first;
+    CHECK(child_start(&second, program, args) == 0);
+    CHECK(read_out(&second, line, sizeof line, 3000, 0) == 0); /* no ready line */
+    CHECK(reap(&second, 3000) == 1);
+    close(second.in);
+    close(second.out);
+    CHECK(waitpid(first.pid, NULL, WNOHANG) == 0); /* still running */
+    if (peer_connect(&p, &first) == 0) {
+        struct shm_paint paint;
+        CHECK(peer_paint(&p, &paint, 2000) == 1);
+        check_paint(&p, &paint, 1);
+        close(first.in);
+        first.in = -1;
+        CHECK(reap(&first, 3000) == 0);
+        munmap((void *)p.region, p.size);
+        close(p.fd);
+    }
+    cleanup_child(&first);
+
+    /* A socket a dead listener left behind is not ours either. */
     CHECK(child_dir(&c) == 0);
     int other = listen_at(c.path);
-    CHECK(other >= 0);
+    close(other);
     CHECK(child_start(&c, program, args) == 0);
-    CHECK(read_out(&c, line, sizeof line, 3000, 1) == 0);
     CHECK(reap(&c, 3000) == 1);
-    int probe = connect_to(c.path);
-    CHECK(probe >= 0); /* still the other listener's */
-    if (probe >= 0)
-        close(probe);
-    close(other);
-    cleanup_child(&c);
-
-    /* A dead listener's socket is stale: replaced. */
-    CHECK(child_dir(&c) == 0);
-    other = listen_at(c.path);
-    close(other);
     CHECK(stat(c.path, &st) == 0 && S_ISSOCK(st.st_mode));
-    CHECK(child_start(&c, program, args) == 0);
-    if (peer_connect(&p, &c) == 0) {
-        close(p.fd);
-        munmap((void *)p.region, p.size);
-    }
-    CHECK(reap(&c, 3000) == 0);
     cleanup_child(&c);
 
     /* Not a socket: refused, untouched. */

@@ -109,10 +109,10 @@ and ignored.
 
 ### Frame socket: romacs-record, surface-frames v1
 
-`--frame-socket PATH` is a private `AF_UNIX` stream socket with mode 0600. A
-socket left at PATH by a dead listener is replaced. A live listener's socket,
-or anything that isn't a socket, is left alone, and the program exits with
-status 1. The program accepts a single connection, then unlinks the path, but
+`--frame-socket PATH` is a private `AF_UNIX` stream socket with mode 0600.
+PATH must not exist. If anything is already there, the program exits with
+status 1 and leaves it alone. `romacs-doom.el` uses a fresh private directory
+for each game. The program accepts a single connection, then unlinks the path, but
 only if the file there is still the socket it bound.
 
 - **Header.** `seq u64le, class u16le, kind u16le, len u32le`. Strings are a

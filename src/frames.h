@@ -51,8 +51,7 @@ struct frames {
 };
 
 /* Listen on PATH (mode 0600) and make the region for WIDTH x HEIGHT
- * frames.  A socket left at PATH by a dead listener is replaced; a live
- * listener's, or anything not a socket, is left alone and refused.
+ * frames.  Anything already at PATH is refused and left alone.
  * 0, or -1 with a message on stderr. */
 int frames_open(struct frames *frames, const char *path, uint32_t width, uint32_t height);
 

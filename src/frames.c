@@ -43,19 +43,6 @@ static int make_region(struct frames *frames)
     return 0;
 }
 
-/* Whether a listener answers on the socket at ADDR.  A socket file whose
- * listener died refuses connections: that one is stale. */
-static bool socket_is_live(const struct sockaddr_un *addr)
-{
-    int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (probe < 0)
-        return true; /* cannot tell: leave it alone */
-    int connected = connect(probe, (const struct sockaddr *)addr, sizeof *addr);
-    bool live = connected == 0 || errno != ECONNREFUSED;
-    close(probe);
-    return live;
-}
-
 static int bind_private(int fd, const struct sockaddr_un *addr)
 {
     mode_t old = umask(0177);
@@ -76,18 +63,11 @@ static int make_listener(struct frames *frames, const char *path)
     frames->listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (frames->listen_fd < 0)
         return -1;
+    /* Whatever is at PATH already is not ours: never probed (a live
+     * listener would take the probe for its peer), never removed. */
+    if (bind_private(frames->listen_fd, &addr) < 0)
+        return -1;
     struct stat st;
-    if (bind_private(frames->listen_fd, &addr) < 0) {
-        if (errno != EADDRINUSE)
-            return -1;
-        if (lstat(path, &st) < 0 || !S_ISSOCK(st.st_mode) || socket_is_live(&addr)) {
-            errno = EADDRINUSE;
-            return -1;
-        }
-        unlink(path);
-        if (bind_private(frames->listen_fd, &addr) < 0)
-            return -1;
-    }
     if (stat(path, &st) < 0)
         return -1;
     frames->path_bound = true;
