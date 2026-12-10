@@ -1,0 +1,175 @@
+# romacs-game-doom
+
+Doom in a Romacs buffer. It is a standalone C program (the
+[doomgeneric](https://github.com/ozkl/doomgeneric) engine) plus one Emacs Lisp
+file, and it has no Rust or Romacs build dependency. Romacs finds it at run
+time as an optional external service, following Romacs's `CONTRACT.md`.
+
+```
+Romacs                                        romacs-game-doom
+──────                                        ────────────────
+lisp/romacs-doom.el ── stdin: key edges (NDJSON) ──▶ session ── input ──▶ Doom
+                    ◀─ stdout: one ready line ────
+display runtime ◀──── frame socket: romacs-record ── frames ◀── DG_DrawFrame
+                      surface-frames v1, memfd
+```
+
+## Build
+
+```sh
+make              # builds ./romacs-game-doom (C11, -Wall -Wextra clean)
+make test         # protocol, key and control tests, then end-to-end runs
+make install      # installs ~/.local/bin/romacs-game-doom
+make fetch-freedoom
+```
+
+`make fetch-freedoom` downloads Freedoom Phase 1 from the latest Freedoom
+GitHub release and installs it as
+`~/.local/share/romacs-game-doom/freedoom1.wad`. Freedoom is a free IWAD.
+Any Doom IWAD works.
+
+`make test-lisp EMACS=romacs` (or a GNU Emacs) runs the Lisp tests. They
+drive the real program through its whole lifecycle, with Romacs's surface
+functions stubbed out.
+
+## Play
+
+```elisp
+(add-to-list 'load-path "/path/to/romacs-game-doom/lisp")
+(require 'romacs-doom)
+```
+
+Then run `M-x romacs-doom`. Use `C-u M-x romacs-doom` to choose the WAD.
+
+The program comes from `romacs-doom-program`. If that is unset, it is looked
+for on `exec-path`, then beside the Lisp file. The WAD comes from
+`romacs-doom-wad`. If that is unset, the first of `freedoom1.wad`,
+`freedoom2.wad`, `doom1.wad`, `doom.wad` and `doom2.wad` is used, searched in
+`~/.local/share/romacs-game-doom/`, `/usr/share/games/doom/` and
+`/usr/share/doom/`. If either one is missing, the command says what is missing
+and how to get it.
+
+Doom runs in `~/.local/share/romacs-game-doom/`, and keeps its settings and
+saves there.
+
+| Keys | Doom |
+|---|---|
+| Arrows, W/S | move, turn |
+| A/D | strafe |
+| Ctrl, F | fire |
+| Space, E | use |
+| Shift | run |
+| Alt | strafe modifier |
+| 1–9 | weapons |
+| Enter, Escape, Tab | menu, back, map |
+| F1–F12 | help, save, load, ... |
+| `C-c C-q` | end the game |
+
+Every letter also types itself, so the cheats work. `C-x`, `M-x` and `C-g`
+keep their usual meaning. When the window loses focus, every held key is
+released.
+
+## How it works
+
+### Control channel: stdin and stdout, NDJSON
+
+Once the frame socket is listening, the program prints one line and flushes
+it:
+
+```json
+{"type":"ready","frame_socket":"PATH","width":640,"height":400}
+```
+
+Nothing else is ever written to stdout. The engine's own output goes to
+stderr. The program then reads these lines:
+
+```json
+{"type":"key","code":"KeyW","pressed":true,"repeat":false}
+{"type":"reset"}
+{"type":"quit"}
+```
+
+`code` is a W3C `KeyboardEvent.code`. A repeat press sends another key-down
+but does not change which keys are held. `reset` releases exactly the keys
+that are held. Malformed lines, and lines over 1 KiB, are reported on stderr
+and ignored.
+
+### Frame socket: romacs-record, surface-frames v1
+
+`--frame-socket PATH` is a private `AF_UNIX` stream socket with mode 0600. A
+stale socket at that path is removed first. The program accepts a single
+connection, then unlinks the path.
+
+- **Header.** `seq u64le, class u16le, kind u16le, len u32le`. Strings are a
+  `u32le` length followed by UTF-8.
+- **Hello.** `seq 0, class 0, kind 0`. Both sides send one. It contains
+  `"ROMACSR\n"`, the framing hash `0xf7089680e3aaab94` (FNV-1a of
+  romacs-record's `FRAMING`), epoch 0, the pid, and one class:
+  `(5, 1, 1, "surface-frames")`. A peer that has a different framing hash or
+  lacks surface-frames v1 is refused.
+- **`REGION_MAP` (5/1).** `region_id u64, size u64`. It carries one memfd as
+  `SCM_RIGHTS` on its first byte. The region is two 640×400×4 slots (2 048 000
+  bytes), sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`, because
+  romacs-record's region reader refuses a region that could be resized.
+- **`SHM_PAINT` (5/3).** `producer u64 (1), seq u64 (1, 2, ...), region_id u64,
+  offset u64, width u32, height u32, stride u32, format u32`, 48 bytes.
+  `format` is 2, `BGRA8_SRGB`. doomgeneric's `0x00RRGGBB` words with alpha
+  set are already B, G, R, A in memory.
+- **`ACK` (5/5).** Sent by Romacs: `producer u64, seq u64`.
+- **`REGION_UNMAP` (5/2).** `region_id u64`. Sent on a clean exit.
+
+At most one paint is in flight at a time. A new frame goes into the slot
+Romacs is not reading. Frames that arrive before the ACK replace that staged
+frame, which is painted as soon as the ACK arrives. The game loop never waits
+for Romacs.
+
+### Lifetime
+
+The program exits cleanly, with status 0 and the socket removed, on any of
+these:
+
+- end of stdin;
+- the frame socket closing;
+- `quit`;
+- SIGTERM, SIGINT or SIGHUP;
+- a peer that fails the hello.
+
+SIGPIPE is ignored. On the Lisp side, killing the buffer sends `quit`, closes
+stdin, and kills the process if it is still running after 2 s. It also frees
+the surface and the stream, and deletes the private socket directory under
+`$XDG_RUNTIME_DIR`. The process sentinel reports an exit in the header line.
+
+### Source
+
+| File | Role |
+|---|---|
+| `src/wire.[ch]` | romacs-record header and hello, surface-frames payloads (pure) |
+| `src/channel.[ch]` | `sendmsg`/`recvmsg` with `SCM_RIGHTS`, bounded record decoder |
+| `src/frames.[ch]` | the producer: socket, sealed region, paint/ACK flow |
+| `src/keymap.[ch]`, `src/input.[ch]` | key codes to Doom keys, held-key tracking |
+| `src/control.[ch]` | the NDJSON parser and line reader (pure) |
+| `src/session.[ch]` | poll loop, signals, the ready line, clean exit |
+| `src/doom_backend.c` | doomgeneric's `DG_*` hooks and `I_GetEvent` |
+| `src/test_pattern.c` | `--test-pattern`: an animated frame source that needs no WAD |
+| `lisp/romacs-doom.el` | the mode, the command, key routing and lifecycle |
+| `vendor/doomgeneric/` | the engine (see `VENDORED.md`) |
+
+### Romacs functions used
+
+`romacs-doom.el` uses these Romacs functions. All the calls are in its
+"Romacs surfaces" section:
+
+- `(romacs-surface-connect-stream PATH)` returns STREAM.
+- `(romacs-surface-bind STREAM PRODUCER WIDTH HEIGHT)` returns a surface ID.
+- `(romacs-surface-detach-stream STREAM)`
+- `(romacs-surface-destroy ID)`
+- `romacs-key-edge-events`, which is buffer-local.
+- `romacs-key-edge` events on `special-event-map`. Their form is
+  `(romacs-key-edge CODE PRESSED REPEAT MODS)`, or `(romacs-key-edge reset)`.
+
+If any of these is missing, `M-x romacs-doom` says that this Romacs cannot
+show external surfaces.
+
+## Licence
+
+GPL-2.0-or-later (`LICENSE`), the licence of the Doom source release.
