@@ -131,7 +131,7 @@ static void report_fps(void)
     if (!fps_started) {
         fps_started = true;
         fps_window_start = now;
-        fps_frames = 1;
+        fps_frames = 0;
         return;
     }
     fps_frames++;

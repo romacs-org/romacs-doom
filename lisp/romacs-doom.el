@@ -252,8 +252,8 @@ romacs-game-doom repository, put a WAD in %s, or set `romacs-doom-wad'"
 (defvar-local romacs-doom--fps nil "Recent frames per second reported by the game, or nil.")
 (defvar-local romacs-doom--buttons 0
   "The mouse buttons held in the game, as Doom's bits.")
-(defvar-local romacs-doom--held-remaps nil
-  "Alist of (PHYSICAL-CODE . SENT-CODE) for currently held remapped keys.")
+(defvar-local romacs-doom--held-keys nil
+  "Alist of (PHYSICAL-CODE . TARGET-CODE) for currently held physical keys.")
 (defun romacs-doom--live-p (buffer)
   "Whether BUFFER is a Doom buffer whose game runs."
   (and (buffer-live-p buffer)
@@ -375,27 +375,34 @@ whose windows changed size.  For the window change functions."
   (seq-find (lambda (entry) (romacs-doom--remap-match-p (car entry) code modifiers))
             remaps))
 
+(defun romacs-doom--target-held-p (target)
+  "Whether any held physical key currently maps to TARGET."
+  (and target (rassoc target romacs-doom--held-keys)))
+
 (defun romacs-doom--translate-key (buffer code pressed repeat modifiers)
   "Translate physical key edge CODE for BUFFER via `romacs-doom-key-remaps'.
-Tracks active remaps in `romacs-doom--held-remaps' so releases still
-match the key that went down, and returns nil when a key is ignored."
+Tracks every held physical key in `romacs-doom--held-keys' so a shared
+target stays down until its last physical holder releases, and returns
+nil when an edge is suppressed."
   (with-current-buffer buffer
     (cond
-     ((eq code 'reset) (setq romacs-doom--held-remaps nil) 'reset)
+     ((eq code 'reset) (setq romacs-doom--held-keys nil) 'reset)
      ((not (stringp code)) nil)
      ((and pressed repeat)
-      (if-let* ((held (assoc code romacs-doom--held-remaps))) (cdr held) code))
+      (if-let* ((held (assoc code romacs-doom--held-keys))) (cdr held) code))
      (pressed
-      (setq romacs-doom--held-remaps (assoc-delete-all code romacs-doom--held-remaps))
-      (if-let* ((match (romacs-doom--lookup-remap code modifiers romacs-doom-key-remaps)))
-          (progn (push (cons code (cdr match)) romacs-doom--held-remaps) (cdr match))
-        code))
+      (setq romacs-doom--held-keys (assoc-delete-all code romacs-doom--held-keys))
+      (let* ((match (romacs-doom--lookup-remap code modifiers romacs-doom-key-remaps))
+             (target (if match (cdr match) code))
+             (held (romacs-doom--target-held-p target)))
+        (push (cons code target) romacs-doom--held-keys)
+        (unless held target)))
      (t
-      (if-let* ((held (assoc code romacs-doom--held-remaps)))
-          (progn (setq romacs-doom--held-remaps
-                       (assoc-delete-all code romacs-doom--held-remaps))
-                 (cdr held))
-        code)))))
+      (let* ((held (assoc code romacs-doom--held-keys))
+             (target (if held (cdr held) code)))
+        (when held
+          (setq romacs-doom--held-keys (assoc-delete-all code romacs-doom--held-keys)))
+        (unless (romacs-doom--target-held-p target) target))))))
 
 (defun romacs-doom--key-message (code pressed repeat)
   "The control message for a key edge of CODE, PRESSED and REPEAT, or nil.
@@ -436,7 +443,7 @@ Doom's DY walks forward when positive; the pointer's goes down."
   "Release every key and button held in BUFFER's game."
   (with-current-buffer buffer
     (setq romacs-doom--buttons 0
-          romacs-doom--held-remaps nil))
+          romacs-doom--held-keys nil))
   (romacs-doom--send buffer '((type . "reset"))))
 
 (defun romacs-doom--set-captured (buffer captured)

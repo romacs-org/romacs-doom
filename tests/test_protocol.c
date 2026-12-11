@@ -963,6 +963,18 @@ static void check_paint(const struct peer *p, const struct shm_paint *paint, uin
     CHECK(opaque);
 }
 
+static void peer_expect_unmap_and_close(struct peer *p)
+{
+    struct wire_header h;
+    uint8_t body[64];
+    int r, unmapped = 0;
+    while ((r = read_record(p->fd, &p->d, &h, body, sizeof body, NULL, NULL, 1000)) == 1)
+        unmapped |= h.kind == KIND_REGION_UNMAP && h.len == 8 && wire_get_u64(body) == 1;
+    CHECK(unmapped && r == -1);
+    munmap((void *)p->region, p->size);
+    close(p->fd);
+}
+
 static void test_pattern_end_to_end(const char *program)
 {
     static const char *const args[] = { "--test-pattern", NULL };
@@ -1001,28 +1013,15 @@ static void test_pattern_end_to_end(const char *program)
     CHECK(last.seq > b.seq + 5);
     CHECK(p.seq_ok);
 
-    /* Stdout stays open while the game lives (a closed one polls as
-     * readable forever and makes GNU Emacs spin).  Any extra output is
-     * only periodic stats lines, never EOF. */
     struct pollfd out = { c.out, POLLIN, 0 };
     CHECK(poll(&out, 1, 50) >= 0 && !(out.revents & POLLHUP));
-
-    /* Stdin's end ends the program, cleanly. */
     close(c.in);
     c.in = -1;
     CHECK(reap(&c, 3000) == 0);
     char extra[256];
     read_out(&c, extra, sizeof extra, 100, 0);
     CHECK(extra[0] == '\0' || strstr(extra, "\"type\":\"stats\"") != NULL);
-    /* The peer sees REGION_UNMAP, then the end. */
-    struct wire_header h;
-    uint8_t body[64];
-    int r, unmapped = 0;
-    while ((r = read_record(p.fd, &p.d, &h, body, sizeof body, NULL, NULL, 1000)) == 1)
-        unmapped |= h.kind == KIND_REGION_UNMAP && h.len == 8 && wire_get_u64(body) == 1;
-    CHECK(unmapped && r == -1);
-    munmap((void *)p.region, p.size);
-    close(p.fd);
+    peer_expect_unmap_and_close(&p);
 out:
     cleanup_child(&c);
 }

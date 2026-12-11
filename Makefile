@@ -3,7 +3,7 @@
 CC      ?= cc
 PREFIX  ?= $(HOME)/.local
 BINDIR  ?= $(PREFIX)/bin
-DATADIR ?= $(HOME)/.local/share/romacs-game-doom
+DATADIR ?= $(if $(XDG_DATA_HOME),$(XDG_DATA_HOME),$(HOME)/.local/share)/romacs-game-doom
 
 EMACS   ?= emacs
 BUILD   := build

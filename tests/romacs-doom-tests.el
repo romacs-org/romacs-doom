@@ -588,6 +588,17 @@ after Control goes up; plain keys, custom remaps, silencing and reset work."
       (should-not (romacs-doom--translate-key (current-buffer) "ControlLeft" t nil '(control)))
       (should-not (romacs-doom--translate-key (current-buffer) "ControlLeft" nil nil nil)))))
 
+(ert-deftest romacs-doom-key-remap-shared-target ()
+  "Releasing a remapped key does not release a target still held physically."
+  (with-temp-buffer
+    ;; Hold physical ArrowDown, press and release C-n, then release ArrowDown.
+    (should (equal (romacs-doom--translate-key (current-buffer) "ArrowDown" t nil nil)
+                   "ArrowDown"))
+    (should-not (romacs-doom--translate-key (current-buffer) "KeyN" t nil '(control)))
+    (should-not (romacs-doom--translate-key (current-buffer) "KeyN" nil nil nil))
+    (should (equal (romacs-doom--translate-key (current-buffer) "ArrowDown" nil nil nil)
+                   "ArrowDown"))))
+
 (ert-deftest romacs-doom-fps-header ()
   "Stats lines update `romacs-doom--fps' and appear in the header line."
   (with-temp-buffer

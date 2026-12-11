@@ -88,6 +88,7 @@ saves there.
 | Right button | strafe (with mouse motion), use (double-click) |
 | Middle button | forward |
 | Arrows, W/S | move, turn |
+| `C-n` / `C-p`, `C-f` / `C-b` | menu navigation (`ArrowDown`/`Up`, `ArrowRight`/`Left`) |
 | A/D | strafe |
 | Ctrl, F | fire |
 | Space, E | use |
@@ -104,14 +105,17 @@ Every letter also types itself, so the cheats work. A key the game uses does
 nothing as an Emacs key, on its own or with Control, Meta or Shift held, so
 firing, strafing and running never kill text, start a search, set the mark or
 take a prefix argument. Only `C-x`, `M-x`, `C-g` and the `C-c` keys keep their
-usual meaning.
+usual meaning. Customize `romacs-doom-key-remaps` to remap physical keys or
+chords live (for example, `((control "KeyN") . "ArrowDown")` or
+`("ControlLeft" . nil)` to ignore a key).
 
 A left click on the game captures the pointer for mouselook (the click
-itself does not fire); the header line says `mouse: locked`, or `click to
-aim` when it is free. Captured, sideways motion turns the view, scaled by
-`romacs-doom-mouse-sensitivity` (3.0). Up and down does nothing, as in
-modern Doom, unless `romacs-doom-mouse-novert` is nil: then it walks, as
-vanilla Doom did. `C-c m` captures the mouse and gives it back.
+itself does not fire); when windowed, the header line shows the live frame
+rate (`N fps`) and `mouse: locked` or `click to aim`. Captured, sideways
+motion turns the view, scaled by `romacs-doom-mouse-sensitivity` (3.0). Up
+and down does nothing, as in modern Doom, unless `romacs-doom-mouse-novert`
+is nil: then it walks, as vanilla Doom did. `C-c m` captures the mouse and
+gives it back.
 
 Every held key and button is let go, and the pointer given back, when the
 game loses the keyboard: when its window shows another buffer or is
@@ -128,10 +132,16 @@ it:
 {"type":"ready","frame_socket":"PATH","width":640,"height":400}
 ```
 
-Nothing else is ever written to stdout, but it stays open until the program
-exits: GNU Emacs treats a running process's closed stdout as always readable
-and polls it in a busy loop. The engine's own output goes to
-stderr. The program then reads these lines:
+While frames are live, stdout also emits a non-blocking frame-rate line once
+per second and stays open until the program exits (GNU Emacs treats a
+running process's closed stdout as always readable and polls it in a busy
+loop):
+
+```json
+{"type":"stats","fps":70}
+```
+
+The engine's own output goes to stderr. The program then reads these lines:
 
 ```json
 {"type":"key","code":"KeyW","pressed":true,"repeat":false}
