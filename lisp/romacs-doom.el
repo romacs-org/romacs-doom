@@ -71,8 +71,11 @@ directory (a checkout of the romacs-game-doom repository)."
   :group 'romacs-doom)
 
 (defcustom romacs-doom-data-directory
-  (expand-file-name "romacs-game-doom"
-                    (or (getenv "XDG_DATA_HOME") (expand-file-name "~/.local/share")))
+  (let ((xdg (getenv "XDG_DATA_HOME")))
+    (expand-file-name "romacs-game-doom"
+                      (if (and xdg (not (string-empty-p xdg)))
+                          xdg
+                        (expand-file-name "~/.local/share"))))
   "Where WADs are looked for first, and where Doom keeps its settings and saves.
 The game runs in this directory."
   :type 'directory

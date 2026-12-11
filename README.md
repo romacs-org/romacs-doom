@@ -9,7 +9,7 @@ time as an optional external service, following Romacs's `CONTRACT.md`.
 Romacs                                        romacs-game-doom
 ──────                                        ────────────────
 lisp/romacs-doom.el ── stdin: keys, mouse (NDJSON) ▶ session ── input ──▶ Doom
-                    ◀─ stdout: one ready line ────
+                    ◀─ stdout: ready, fps ────────
 display runtime ◀──── frame socket: romacs-record ── frames ◀── DG_DrawFrame
                       surface-frames v1, memfd
 ```
@@ -25,8 +25,9 @@ make fetch-freedoom
 
 `make fetch-freedoom` downloads Freedoom Phase 1 from the latest Freedoom
 GitHub release and installs it as
-`~/.local/share/romacs-game-doom/freedoom1.wad`. Freedoom is a free IWAD.
-Any Doom IWAD works.
+`${XDG_DATA_HOME:-~/.local/share}/romacs-game-doom/freedoom1.wad`
+(an unset or empty `XDG_DATA_HOME` falls back to `~/.local/share`).
+Freedoom is a free IWAD. Any Doom IWAD works.
 
 To lint the Lisp, run this, pointing `--root` at a Romacs tree that has
 external surfaces:
