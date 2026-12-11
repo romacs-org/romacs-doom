@@ -1,6 +1,7 @@
-/* input.c: key edges from Romacs as Doom key events. */
+/* input.c: key edges and mouse motion from Romacs as Doom events. */
 #include "input.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "keymap.h"
@@ -67,11 +68,43 @@ int input_key(struct input *input, const char *code, bool pressed, bool repeat)
     return 0;
 }
 
+void input_mouse(struct input *input, double dx, double dy, unsigned buttons)
+{
+    input->mouse_dx += dx;
+    input->mouse_dy += dy;
+    input->clicked |= buttons & ~input->buttons;
+    input->buttons = buttons;
+}
+
 void input_reset(struct input *input)
 {
     for (int i = 0; i < keymap_size; i++)
         if (input->held[i])
             release(input, i);
+    input->mouse_dx = input->mouse_dy = 0;
+    input->buttons = input->clicked = 0;
+}
+
+/* The whole part of *MOTION, within INPUT_MAX_MOTION; the fraction stays
+ * for the next tic, and what is past the bound is dropped. */
+static int take_motion(double *motion)
+{
+    double whole = trunc(*motion);
+    *motion -= whole;
+    return (int)fmax(-INPUT_MAX_MOTION, fmin(INPUT_MAX_MOTION, whole));
+}
+
+bool input_take_mouse(struct input *input, struct input_mouse *mouse)
+{
+    mouse->dx = take_motion(&input->mouse_dx);
+    mouse->dy = take_motion(&input->mouse_dy);
+    unsigned buttons = input->buttons | input->clicked;
+    input->clicked = 0;
+    if (mouse->dx == 0 && mouse->dy == 0 && buttons == input->buttons_posted)
+        return false;
+    input->buttons_posted = buttons;
+    mouse->buttons = (int)buttons;
+    return true;
 }
 
 bool input_pop(struct input *input, struct input_event *event)

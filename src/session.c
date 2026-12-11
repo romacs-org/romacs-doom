@@ -118,14 +118,11 @@ static void on_control(const struct control_msg *msg, void *data)
     case CONTROL_KEY:
         input_key(&session.input, msg->code, msg->pressed, msg->repeat);
         break;
+    case CONTROL_MOUSE:
+        input_mouse(&session.input, msg->dx, msg->dy, msg->buttons);
+        break;
     case CONTROL_RESET:
         input_reset(&session.input);
-        break;
-    case CONTROL_RESIZE:
-        /* A size it cannot take is only reported; a lost peer ends us. */
-        frames_resize(&session.frames, msg->width, msg->height);
-        if (session.frames.state == FRAMES_CLOSED)
-            *quit = true;
         break;
     case CONTROL_QUIT:
         *quit = true;

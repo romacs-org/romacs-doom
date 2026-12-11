@@ -28,7 +28,6 @@
 #include "frames.h"
 #include "input.h"
 #include "keymap.h"
-#include "scale.h"
 #include "wire.h"
 
 static int failures, checks;
@@ -392,6 +391,68 @@ static void test_input(void)
     CHECK(input_take(&in, batch, 63) == 0);
 }
 
+static void test_input_mouse(void)
+{
+    struct input in;
+    struct input_mouse m;
+    input_init(&in);
+    /* Nothing moved, nothing held: Doom hears nothing. */
+    CHECK(!input_take_mouse(&in, &m));
+    /* Motion adds up between tics, into one event. */
+    input_mouse(&in, 3, 0, 0);
+    input_mouse(&in, 4, -2, 0);
+    CHECK(input_take_mouse(&in, &m) && m.dx == 7 && m.dy == -2 && m.buttons == 0);
+    CHECK(!input_take_mouse(&in, &m));
+    /* Fractions carry over to the next tic, either way. */
+    input_mouse(&in, 0.6, 0, 0);
+    CHECK(!input_take_mouse(&in, &m));
+    input_mouse(&in, 0.6, 0, 0);
+    CHECK(input_take_mouse(&in, &m) && m.dx == 1);
+    input_mouse(&in, -1.5, 0, 0);
+    CHECK(input_take_mouse(&in, &m) && m.dx == -1);
+    input_mouse(&in, -0.4, 0, 0); /* 0.2 left, then -0.2: nothing whole */
+    CHECK(!input_take_mouse(&in, &m));
+    /* A flick past Doom's 16-bit turn is bounded, the excess dropped. */
+    input_mouse(&in, 1e6, -1e6, 0);
+    CHECK(input_take_mouse(&in, &m) && m.dx == INPUT_MAX_MOTION && m.dy == -INPUT_MAX_MOTION);
+    CHECK(!input_take_mouse(&in, &m));
+
+    /* Buttons are the mask held: posted when it changes. */
+    input_init(&in);
+    input_mouse(&in, 0, 0, 1);
+    CHECK(input_take_mouse(&in, &m) && m.buttons == 1 && m.dx == 0);
+    CHECK(!input_take_mouse(&in, &m)); /* still held: nothing new */
+    input_mouse(&in, 5, 0, 1);
+    CHECK(input_take_mouse(&in, &m) && m.buttons == 1 && m.dx == 5);
+    input_mouse(&in, 0, 0, 3);
+    CHECK(input_take_mouse(&in, &m) && m.buttons == 3);
+    input_mouse(&in, 0, 0, 2);
+    CHECK(input_take_mouse(&in, &m) && m.buttons == 2);
+    input_mouse(&in, 0, 0, 0);
+    CHECK(input_take_mouse(&in, &m) && m.buttons == 0);
+    CHECK(!input_take_mouse(&in, &m));
+    /* A click within one tic is down for that tic, up the next. */
+    input_mouse(&in, 0, 0, 1);
+    input_mouse(&in, 0, 0, 0);
+    CHECK(input_take_mouse(&in, &m) && m.buttons == 1);
+    CHECK(input_take_mouse(&in, &m) && m.buttons == 0);
+    CHECK(!input_take_mouse(&in, &m));
+
+    /* Reset lets the buttons go, so Doom sees them up, and drops motion. */
+    input_mouse(&in, 0, 0, 5);
+    input_key(&in, "KeyW", true, false);
+    CHECK(input_take_mouse(&in, &m) && m.buttons == 5);
+    input_mouse(&in, 9.5, 0, 5);
+    input_reset(&in);
+    CHECK(input_take_mouse(&in, &m) && m.buttons == 0 && m.dx == 0 && m.dy == 0);
+    CHECK(!input_take_mouse(&in, &m));
+    struct input_event e;
+    CHECK(input_pop(&in, &e) && e.pressed && input_pop(&in, &e) && !e.pressed);
+    /* Reset with nothing held tells Doom nothing. */
+    input_reset(&in);
+    CHECK(!input_take_mouse(&in, &m));
+}
+
 static int parse(const char *line, struct control_msg *msg)
 {
     return control_parse(line, strlen(line), msg);
@@ -426,22 +487,33 @@ static void test_control_parse(void)
     CHECK(parse("{\"type\":\"key\",\"code\":\"ThisCodeIsFarTooLongForAnyKeyboardKey\",\"pressed\":true}", &m) < 0);
     CHECK(parse("{\"type\":\"res\x01" "et\"}", &m) < 0);
 
-    /* Resize: two whole numbers, bounded later by frames_clamp_size. */
-    CHECK(parse("{\"type\":\"resize\",\"width\":1920,\"height\":1080}", &m) == 0);
-    CHECK(m.type == CONTROL_RESIZE && m.width == 1920 && m.height == 1080);
-    CHECK(parse("{\"height\":0,\"type\":\"resize\",\"width\":4294967295}", &m) == 0);
-    CHECK(m.type == CONTROL_RESIZE && m.width == 4294967295u && m.height == 0);
-    CHECK(parse("{\"type\":\"resize\",\"width\":1920}", &m) < 0);                 /* no height */
-    CHECK(parse("{\"type\":\"resize\",\"width\":-1,\"height\":10}", &m) < 0);
-    CHECK(parse("{\"type\":\"resize\",\"width\":1.5,\"height\":10}", &m) < 0);
-    CHECK(parse("{\"type\":\"resize\",\"width\":1e3,\"height\":10}", &m) < 0);
-    CHECK(parse("{\"type\":\"resize\",\"width\":4294967296,\"height\":10}", &m) < 0);
-    CHECK(parse("{\"type\":\"resize\",\"width\":\"640\",\"height\":10}", &m) < 0);
-    CHECK(parse("{\"type\":\"resize\",\"width\":null,\"height\":10}", &m) < 0);
+    /* Mouse: motion either way, whole or not; buttons a small mask. */
+    CHECK(parse("{\"type\":\"mouse\",\"dx\":12,\"dy\":-3,\"buttons\":1}", &m) == 0);
+    CHECK(m.type == CONTROL_MOUSE && m.dx == 12 && m.dy == -3 && m.buttons == 1);
+    CHECK(parse("{\"buttons\":0,\"type\":\"mouse\",\"dx\":-0.75,\"dy\":1.5e1}", &m) == 0);
+    CHECK(m.type == CONTROL_MOUSE && m.dx == -0.75 && m.dy == 15 && m.buttons == 0);
+    CHECK(parse("{\"type\":\"mouse\",\"buttons\":255}", &m) == 0);
+    CHECK(m.type == CONTROL_MOUSE && m.dx == 0 && m.dy == 0 && m.buttons == 255);
+    /* Out-of-range motion is bounded, not refused. */
+    CHECK(parse("{\"type\":\"mouse\",\"dx\":-1e300,\"dy\":1e9,\"buttons\":0}", &m) == 0);
+    CHECK(m.dx == -CONTROL_MAX_MOTION && m.dy == CONTROL_MAX_MOTION);
+    CHECK(parse("{\"type\":\"mouse\",\"dx\":1}", &m) < 0);                       /* no buttons */
+    CHECK(parse("{\"type\":\"mouse\",\"dx\":1e999,\"buttons\":0}", &m) < 0);    /* not finite */
+    CHECK(parse("{\"type\":\"mouse\",\"dx\":\"1\",\"buttons\":0}", &m) < 0);
+    CHECK(parse("{\"type\":\"mouse\",\"dx\":null,\"buttons\":0}", &m) < 0);
+    CHECK(parse("{\"type\":\"mouse\",\"dx\":1-2,\"buttons\":0}", &m) < 0);
+    CHECK(parse("{\"type\":\"mouse\",\"dx\":-,\"buttons\":0}", &m) < 0);
+    CHECK(parse("{\"type\":\"mouse\",\"dx\":1234567890123456789012345678901234,\"buttons\":0}", &m) < 0);
+    CHECK(parse("{\"type\":\"mouse\",\"buttons\":-1}", &m) < 0);
+    CHECK(parse("{\"type\":\"mouse\",\"buttons\":1.5}", &m) < 0);
+    CHECK(parse("{\"type\":\"mouse\",\"buttons\":256}", &m) < 0);
+    CHECK(parse("{\"type\":\"mouse\",\"buttons\":true}", &m) < 0);
+    /* The old resize is no message now. */
+    CHECK(parse("{\"type\":\"resize\",\"width\":1920,\"height\":1080}", &m) < 0);
 }
 
 struct seen {
-    int keys, resets, quits;
+    int keys, resets, quits, mice;
     char last_code[CONTROL_MAX_CODE];
 };
 
@@ -454,6 +526,7 @@ static void on_msg(const struct control_msg *msg, void *data)
     }
     s->resets += msg->type == CONTROL_RESET;
     s->quits += msg->type == CONTROL_QUIT;
+    s->mice += msg->type == CONTROL_MOUSE;
 }
 
 static void test_control_stream(void)
@@ -465,9 +538,10 @@ static void test_control_stream(void)
                          "\n"
                          "garbage\n"
                          "{\"type\":\"reset\"}\n"
+                         "{\"type\":\"mouse\",\"dx\":2.5,\"dy\":0,\"buttons\":1}\n"
                          "{\"type\":\"key\",\"code\":\"KeyS\",\"pre";
     int bad = control_feed(&r, stream, strlen(stream), on_msg, &s);
-    CHECK(bad == 1 && s.keys == 1 && s.resets == 1);
+    CHECK(bad == 1 && s.keys == 1 && s.resets == 1 && s.mice == 1);
     bad = control_feed(&r, "ssed\":false}\n{\"type\":\"quit\"}\n", 30, on_msg, &s);
     CHECK(bad == 0 && s.keys == 2 && strcmp(s.last_code, "KeyS") == 0 && s.quits == 1);
 
@@ -480,41 +554,6 @@ static void test_control_stream(void)
 }
 
 
-/* ---- output size and scaling ---------------------------------------------- */
-
-static void clamped(uint32_t w, uint32_t h, uint32_t *ow, uint32_t *oh)
-{
-    *ow = w;
-    *oh = h;
-    frames_clamp_size(ow, oh);
-}
-
-static void test_clamp(void)
-{
-    uint32_t w, h;
-    clamped(1920, 1080, &w, &h);
-    CHECK(w == 1920 && h == 1080);
-    clamped(3840, 2160, &w, &h); /* 4K, double-buffered, fits 64 MiB */
-    CHECK(w == 3840 && h == 2160);
-    clamped(10, 0, &w, &h);
-    CHECK(w == FRAMES_MIN_EDGE && h == FRAMES_MIN_EDGE);
-    clamped(100000, 100, &w, &h);
-    CHECK(w == FRAMES_MAX_EDGE && h == 100);
-    /* 5K: shrunk by one factor to fit, its shape kept. */
-    clamped(5120, 2880, &w, &h);
-    CHECK(w == 3861 && h == 2172); /* romacs-doom.el's clamp gives the same */
-    CHECK((uint64_t)w * h <= FRAMES_MAX_PIXELS && (uint64_t)w * h > FRAMES_MAX_PIXELS * 99 / 100);
-    CHECK(w * 9 / 16 >= h - 1 && w * 9 / 16 <= h + 1);
-    CHECK(2 * (uint64_t)w * h * 4 <= (uint64_t)64 << 20);
-    clamped(UINT32_MAX, UINT32_MAX, &w, &h);
-    CHECK(w == 2896 && h == 2896);
-}
-
-static uint32_t at(const uint32_t *dst, uint32_t stride, uint32_t x, uint32_t y)
-{
-    return dst[(size_t)y * stride + x];
-}
-
 /* A source whose every pixel is distinct: 0x00XXXYYY-ish, never black. */
 static uint32_t *numbered_source(uint32_t w, uint32_t h)
 {
@@ -525,93 +564,6 @@ static uint32_t *numbered_source(uint32_t w, uint32_t h)
     return src;
 }
 
-static void test_scale(void)
-{
-    uint32_t *src = numbered_source(WIDTH, HEIGHT);
-    struct scale s;
-
-    /* 1920x1080 (16:9): pillarboxed, 1728x1080 centred. */
-    CHECK(scale_init(&s, WIDTH, HEIGHT, 1920, 1080) == 0);
-    CHECK(s.w == 1728 && s.h == 1080 && s.x0 == 96 && s.y0 == 0);
-    uint32_t *dst = malloc(1920u * 1080 * 4);
-    memset(dst, 0x5a, 1920u * 1080 * 4);
-    scale_clear(&s, dst);
-    scale_blit(&s, src, dst);
-    CHECK(at(dst, 1920, 0, 0) == SCALE_BLACK && at(dst, 1920, 95, 540) == SCALE_BLACK);
-    CHECK(at(dst, 1920, 1824, 0) == SCALE_BLACK && at(dst, 1920, 1919, 1079) == SCALE_BLACK);
-    CHECK(at(dst, 1920, 96, 0) == (src[0] | SCALE_BLACK));
-    CHECK(at(dst, 1920, 1823, 1079) == (src[(size_t)HEIGHT * WIDTH - 1] | SCALE_BLACK));
-    /* Nearest neighbour: output (x, y) shows the source pixel under its centre. */
-    int exact = 1;
-    for (uint32_t y = 0; y < 1080; y += 13)
-        for (uint32_t x = 0; x < 1728; x += 17) {
-            uint32_t sx = (uint32_t)((x + 0.5) * WIDTH / 1728), sy = (uint32_t)((y + 0.5) * HEIGHT / 1080);
-            exact &= at(dst, 1920, 96 + x, y) == (src[(size_t)sy * WIDTH + sx] | SCALE_BLACK);
-        }
-    CHECK(exact);
-    scale_free(&s);
-    free(dst);
-
-    /* A taller output is letterboxed: 640x600 puts 640x400 at y 100. */
-    CHECK(scale_init(&s, WIDTH, HEIGHT, 640, 600) == 0);
-    CHECK(s.w == 640 && s.h == 400 && s.x0 == 0 && s.y0 == 100);
-    dst = malloc(640u * 600 * 4);
-    scale_clear(&s, dst);
-    scale_blit(&s, src, dst);
-    CHECK(at(dst, 640, 320, 99) == SCALE_BLACK && at(dst, 640, 320, 500) == SCALE_BLACK);
-    CHECK(memcmp(dst + 100 * 640, src, 4) != 0); /* alpha set */
-    int same = 1;
-    for (uint32_t i = 0; i < WIDTH * HEIGHT; i++)
-        same &= dst[100 * 640 + i] == (src[i] | SCALE_BLACK);
-    CHECK(same); /* 1:1 is a copy */
-    scale_free(&s);
-    free(dst);
-
-    /* Exactly 2x: each source pixel a 2x2 block. */
-    CHECK(scale_init(&s, WIDTH, HEIGHT, 1280, 800) == 0);
-    dst = malloc(1280u * 800 * 4);
-    scale_clear(&s, dst);
-    scale_blit(&s, src, dst);
-    int blocks = 1;
-    for (uint32_t y = 0; y < 800; y += 7)
-        for (uint32_t x = 0; x < 1280; x += 5)
-            blocks &= at(dst, 1280, x, y) == (src[(y / 2) * WIDTH + x / 2] | SCALE_BLACK);
-    CHECK(blocks);
-    scale_free(&s);
-    free(dst);
-
-    /* Smaller than the source still fits. */
-    CHECK(scale_init(&s, WIDTH, HEIGHT, 64, 64) == 0);
-    CHECK(s.w == 64 && s.h == 40 && s.y0 == 12);
-    scale_free(&s);
-
-    /* Speed: a frame at 1920x1080 and at 4K, the margins already black. */
-    const uint32_t sizes[][2] = { { 1920, 1080 }, { 3840, 2160 } };
-    for (int i = 0; i < 2; i++) {
-        uint32_t w = sizes[i][0], h = sizes[i][1];
-        CHECK(scale_init(&s, WIDTH, HEIGHT, w, h) == 0);
-        dst = malloc((size_t)w * h * 4);
-        scale_clear(&s, dst);
-        scale_blit(&s, src, dst);
-        enum { RUNS = 50 };
-        long start = 0;
-        struct timespec t0, t1;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        for (int r = 0; r < RUNS; r++)
-            scale_blit(&s, src, dst);
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        start = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000;
-        double ms = start / 1000.0 / RUNS;
-        printf("scale_blit %ux%u: %.3f ms a frame\n", w, h, ms);
-        CHECK(ms < 20.0); /* loose: a 35 Hz frame is 28 ms */
-        scale_free(&s);
-        free(dst);
-    }
-    free(src);
-}
-
-/* The next record on FD, of class surface-frames and KIND, into BODY;
- * its descriptor, if any, into *FD_OUT.  Whether it came. */
 static int expect_record(int fd, struct decoder *d, uint16_t kind, uint8_t *body, int *fd_out)
 {
     struct wire_header h;
@@ -629,9 +581,9 @@ static int expect_record(int fd, struct decoder *d, uint16_t kind, uint8_t *body
 
 static int connect_to(const char *path);
 
-/* The producer in this process, against a peer on its socket: an equal
- * frame is not painted again, and a resize maps a new region, unmaps the
- * old one, and paints the last frame there, fitted and centred. */
+/* The producer in this process, against a peer on its socket: frames
+ * are painted opaque, at their own size, in the one region; an equal
+ * frame is not painted again. */
 static void test_frames_in_process(void)
 {
     char dir[] = "/tmp/romacs-doom-unit.XXXXXX", path[128];
@@ -658,7 +610,8 @@ static void test_frames_in_process(void)
     struct shm_paint paint;
     CHECK(expect_record(fd, &d, KIND_REGION_MAP, body, &region_fd));
     CHECK(wire_region_map_decode(body, REGION_MAP_LEN, &map) == 0 && map.region_id == 1 && map.size == 2 * SLOT);
-    close(region_fd);
+    if (region_fd >= 0)
+        close(region_fd);
     CHECK(expect_record(fd, &d, KIND_SHM_PAINT, body, NULL));
     CHECK(wire_shm_paint_decode(body, SHM_PAINT_LEN, &paint) == 0 && paint.seq == 1 && paint.region_id == 1);
 
@@ -674,40 +627,17 @@ static void test_frames_in_process(void)
     CHECK(expect_record(fd, &d, KIND_SHM_PAINT, body, NULL));
     CHECK(wire_shm_paint_decode(body, SHM_PAINT_LEN, &paint) == 0 && paint.seq == 2);
 
-    /* Resize with paint 2 in flight: the new region, then the old one's
-     * unmap; the repaint waits for the ACK. */
-    CHECK(frames_resize(&f, 1000, 400) == 0);
-    CHECK(f.width == 1000 && f.height == 400 && f.region.id == 2);
-    CHECK(expect_record(fd, &d, KIND_REGION_MAP, body, &region_fd));
-    CHECK(wire_region_map_decode(body, REGION_MAP_LEN, &map) == 0);
-    CHECK(map.region_id == 2 && map.size == 2ull * 1000 * 400 * 4 && region_fd >= 0);
-    int seals = fcntl(region_fd, F_GET_SEALS);
-    CHECK(seals >= 0 && (seals & (F_SEAL_SHRINK | F_SEAL_GROW)) == (F_SEAL_SHRINK | F_SEAL_GROW));
-    CHECK(expect_record(fd, &d, KIND_REGION_UNMAP, body, NULL) && wire_get_u64(body) == 1);
-    CHECK(read_record(fd, &d, &h, body, sizeof body, NULL, NULL, 50) == 0);
-    wire_ack_encode(&(struct ack){ 1, 2 }, ack);
-    CHECK(channel_send_record(fd, seq++, CLASS_SURFACE_FRAMES, KIND_ACK, ack, sizeof ack, -1) == 0);
-    CHECK(frames_on_readable(&f) == 0);
-    CHECK(expect_record(fd, &d, KIND_SHM_PAINT, body, NULL));
-    CHECK(wire_shm_paint_decode(body, SHM_PAINT_LEN, &paint) == 0);
-    CHECK(paint.seq == 3 && paint.region_id == 2 && paint.width == 1000 && paint.height == 400);
-    CHECK(paint.stride == 4000 && paint.offset + 4000ull * 400 <= map.size);
-    const uint8_t *view = mmap(NULL, map.size, PROT_READ, MAP_SHARED, region_fd, 0);
-    CHECK(view != MAP_FAILED);
-    if (view != MAP_FAILED) {
-        const uint32_t *px = (const uint32_t *)(view + paint.offset);
-        CHECK(px[0] == SCALE_BLACK && px[179] == SCALE_BLACK && px[1000 * 400 - 1] == SCALE_BLACK);
-        CHECK(px[820] == SCALE_BLACK && px[819] == (b[WIDTH - 1] | SCALE_BLACK));
-        CHECK(px[180] == (b[0] | SCALE_BLACK) && px[399 * 1000 + 180] == (b[399 * WIDTH] | SCALE_BLACK));
-        munmap((void *)view, map.size);
-    }
-    close(region_fd);
+    CHECK(paint.width == WIDTH && paint.height == HEIGHT && paint.stride == WIDTH * 4);
+    CHECK(paint.format == FORMAT_BGRA8_SRGB && paint.offset == SLOT);
+    const uint32_t *px = (const uint32_t *)(f.region.map + paint.offset);
+    int same = 1;
+    for (uint32_t i = 0; i < WIDTH * HEIGHT; i++)
+        same &= px[i] == (b[i] | FRAMES_OPAQUE);
+    CHECK(same);
 
-    /* The same size again: nothing sent.  Closing unmaps region 2. */
-    CHECK(frames_resize(&f, 1000, 400) == 0);
-    CHECK(read_record(fd, &d, &h, body, sizeof body, NULL, NULL, 50) == 0);
+    /* Closing unmaps the region. */
     frames_close(&f);
-    CHECK(expect_record(fd, &d, KIND_REGION_UNMAP, body, NULL) && wire_get_u64(body) == 2);
+    CHECK(expect_record(fd, &d, KIND_REGION_UNMAP, body, NULL) && wire_get_u64(body) == 1);
     close(fd);
     rmdir(dir);
     free(a);
@@ -873,10 +803,8 @@ struct peer {
     int seq_ok;         /* its record seqs went 0, 1, 2, ... */
 };
 
-/* Connect P to C, whose first region is REGION, for WIDTH x HEIGHT
- * frames. */
-static int peer_connect_at(struct peer *p, struct child *c, uint64_t region, uint32_t width,
-                           uint32_t height)
+/* Connect P to C: one region, 1, for two 640x400 frames. */
+static int peer_connect(struct peer *p, struct child *c)
 {
     char line[256];
     read_out(c, line, sizeof line, 3000, 1);
@@ -910,8 +838,8 @@ static int peer_connect_at(struct peer *p, struct child *c, uint64_t region, uin
     struct region_map map = { 0, 0 };
     CHECK(h.seq == 1 && h.class_id == CLASS_SURFACE_FRAMES && h.kind == KIND_REGION_MAP);
     p->their_seq = 1;
-    CHECK(wire_region_map_decode(body, h.len, &map) == 0 && map.region_id == region
-          && map.size == 2ull * width * height * 4);
+    CHECK(wire_region_map_decode(body, h.len, &map) == 0 && map.region_id == 1
+          && map.size == 2 * SLOT);
     CHECK(nfds == 1);
     if (nfds != 1)
         return -1;
@@ -926,11 +854,6 @@ static int peer_connect_at(struct peer *p, struct child *c, uint64_t region, uin
     /* Connected: the socket is gone from the file system. */
     CHECK(stat(c->path, &st) < 0 && errno == ENOENT);
     return p->region == MAP_FAILED ? -1 : 0;
-}
-
-static int peer_connect(struct peer *p, struct child *c)
-{
-    return peer_connect_at(p, c, 1, WIDTH, HEIGHT);
 }
 
 static int peer_paint(struct peer *p, struct shm_paint *paint, int timeout_ms)
@@ -965,25 +888,18 @@ static uint32_t pixel(const struct peer *p, const struct shm_paint *paint, uint3
     return v;
 }
 
-static void check_paint_at(const struct peer *p, const struct shm_paint *paint, uint64_t seq,
-                           uint64_t region, uint32_t width, uint32_t height)
-{
-    uint64_t slot = (uint64_t)width * height * 4;
-    CHECK(paint->producer == 1 && paint->seq == seq && paint->region_id == region);
-    CHECK(paint->width == width && paint->height == height && paint->stride == width * 4);
-    CHECK(paint->format == FORMAT_BGRA8_SRGB);
-    CHECK(paint->offset == 0 || paint->offset == slot);
-    CHECK(paint->offset + (uint64_t)paint->stride * paint->height <= p->size);
-    int opaque = 1;
-    for (uint32_t y = 0; y < height; y += 37)
-        for (uint32_t x = 0; x < width; x += 41)
-            opaque &= (pixel(p, paint, x, y) >> 24) == 0xff;
-    CHECK(opaque);
-}
-
 static void check_paint(const struct peer *p, const struct shm_paint *paint, uint64_t seq)
 {
-    check_paint_at(p, paint, seq, 1, WIDTH, HEIGHT);
+    CHECK(paint->producer == 1 && paint->seq == seq && paint->region_id == 1);
+    CHECK(paint->width == WIDTH && paint->height == HEIGHT && paint->stride == WIDTH * 4);
+    CHECK(paint->format == FORMAT_BGRA8_SRGB);
+    CHECK(paint->offset == 0 || paint->offset == SLOT);
+    CHECK(paint->offset + (uint64_t)paint->stride * paint->height <= p->size);
+    int opaque = 1;
+    for (uint32_t y = 0; y < HEIGHT; y += 37)
+        for (uint32_t x = 0; x < WIDTH; x += 41)
+            opaque &= (pixel(p, paint, x, y) >> 24) == 0xff;
+    CHECK(opaque);
 }
 
 static void test_pattern_end_to_end(const char *program)
@@ -1051,10 +967,9 @@ out:
 }
 
 
-/* A resize line: the program maps a 1000x400 region as 2, unmaps 1, and
- * paints the pattern there pillarboxed, its centre square where the
- * source's centre lands. */
-static void test_pattern_resize(const char *program)
+/* Mouse motion moves the pattern's square; a resize line is malformed
+ * and changes nothing: the frames stay 640x400 in region 1. */
+static void test_pattern_mouse(const char *program)
 {
     static const char *const args[] = { "--test-pattern", NULL };
     struct child c;
@@ -1062,66 +977,32 @@ static void test_pattern_resize(const char *program)
     CHECK(spawn(&c, program, args) == 0);
     if (peer_connect(&p, &c) < 0)
         goto out;
-    struct shm_paint a, b;
-    CHECK(peer_paint(&p, &a, 2000) == 1);
+    struct shm_paint last;
+    CHECK(peer_paint(&p, &last, 2000) == 1);
+    uint32_t cx = (WIDTH - 32) / 2 + 2, cy = (HEIGHT - 32) / 2 + 2;
+    CHECK((pixel(&p, &last, cx, cy) & 0xffffffu) == 0xffffffu);
+    /* 100 to the right, as halves: fractions add up. */
+    for (int i = 0; i < 200; i++)
+        CHECK(send_line(&c, "{\"type\":\"mouse\",\"dx\":0.5,\"dy\":0,\"buttons\":0}\n") == 0);
     CHECK(send_line(&c, "{\"type\":\"resize\",\"width\":1000,\"height\":400}\n") == 0);
-    uint8_t body[256];
-    int region_fd = -1;
-    struct region_map map = { 0, 0 };
-    CHECK(expect_record(p.fd, &p.d, KIND_REGION_MAP, body, &region_fd));
-    CHECK(wire_region_map_decode(body, REGION_MAP_LEN, &map) == 0 && map.region_id == 2);
-    CHECK(map.size == 2ull * 1000 * 400 * 4 && region_fd >= 0);
-    CHECK(expect_record(p.fd, &p.d, KIND_REGION_UNMAP, body, NULL) && wire_get_u64(body) == 1);
-    munmap((void *)p.region, p.size);
-    p.region = mmap(NULL, map.size, PROT_READ, MAP_SHARED, region_fd, 0);
-    p.size = map.size;
-    close(region_fd);
-    CHECK(p.region != MAP_FAILED);
-    if (p.region == MAP_FAILED)
-        goto out;
-    peer_ack(&p, a.seq);
-    CHECK(peer_paint(&p, &b, 1000) == 1);
-    check_paint_at(&p, &b, a.seq + 1, 2, 1000, 400);
-    CHECK(pixel(&p, &b, 10, 200) == SCALE_BLACK && pixel(&p, &b, 990, 200) == SCALE_BLACK);
-    CHECK((pixel(&p, &b, 180 + WIDTH / 2, HEIGHT / 2) & 0xffffffu) == 0xffffffu);
-    /* Out of bounds: clamped, not refused. */
-    CHECK(send_line(&c, "{\"type\":\"resize\",\"width\":1,\"height\":99999999}\n") == 0);
-    CHECK(expect_record(p.fd, &p.d, KIND_REGION_MAP, body, &region_fd));
-    CHECK(wire_region_map_decode(body, REGION_MAP_LEN, &map) == 0 && map.region_id == 3);
-    CHECK(map.size == 2ull * FRAMES_MIN_EDGE * FRAMES_MAX_EDGE * 4);
-    close(region_fd);
+    long end = now_ms() + 300;
+    while (now_ms() < end) {
+        peer_ack(&p, last.seq);
+        if (peer_paint(&p, &last, 500) != 1)
+            break;
+    }
+    check_paint(&p, &last, last.seq);
+    CHECK((pixel(&p, &last, cx, cy) & 0xffffffu) != 0xffffffu);
+    CHECK((pixel(&p, &last, cx + 100, cy) & 0xffffffu) == 0xffffffu);
+    CHECK((pixel(&p, &last, cx + 100 + 29, cy + 29) & 0xffffffu) == 0xffffffu);
+    CHECK((pixel(&p, &last, cx + 100 + 31, cy) & 0xffffffu) != 0xffffffu);
+    CHECK(p.seq_ok);
     close(c.in);
     c.in = -1;
     CHECK(reap(&c, 3000) == 0);
     munmap((void *)p.region, p.size);
     close(p.fd);
 out:
-    cleanup_child(&c);
-}
-
-/* A resize before Romacs connects changes the region it is first given. */
-static void test_pattern_resize_early(const char *program)
-{
-    static const char *const args[] = { "--test-pattern", NULL };
-    struct child c;
-    struct peer p;
-    CHECK(spawn(&c, program, args) == 0);
-    /* The ready line is read by peer_connect_at; the resize waits behind
-     * it in the pipe, and is read well before the connection. */
-    CHECK(send_line(&c, "{\"type\":\"resize\",\"width\":640,\"height\":600}\n") == 0);
-    usleep(200000);
-    if (peer_connect_at(&p, &c, 2, 640, 600) == 0) {
-        struct shm_paint paint;
-        CHECK(peer_paint(&p, &paint, 2000) == 1);
-        check_paint_at(&p, &paint, 1, 2, 640, 600);
-        CHECK(pixel(&p, &paint, 320, 50) == SCALE_BLACK && pixel(&p, &paint, 320, 550) == SCALE_BLACK);
-        CHECK((pixel(&p, &paint, WIDTH / 2, 100 + HEIGHT / 2) & 0xffffffu) == 0xffffffu);
-        close(c.in);
-        c.in = -1;
-        CHECK(reap(&c, 3000) == 0);
-        munmap((void *)p.region, p.size);
-        close(p.fd);
-    }
     cleanup_child(&c);
 }
 
@@ -1380,6 +1261,103 @@ static void play(struct peer *p, int ms)
         peer_ack(p, paint.seq);
 }
 
+/* Paint and acknowledge for MS milliseconds; the last paint in *LAST. */
+static void play_last(struct peer *p, int ms, struct shm_paint *last)
+{
+    long end = now_ms() + ms;
+    while (now_ms() < end && peer_paint(p, last, 500) == 1)
+        peer_ack(p, last->seq);
+}
+
+/* How many of the pixels of X0..X1 x Y0..Y1, every third, differ
+ * between the frame in BEFORE (copied from SHOT) and the last paint. */
+static int changed(const struct peer *p, const struct shm_paint *paint, const uint32_t *before,
+                   uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1)
+{
+    int n = 0;
+    for (uint32_t y = y0; y < y1; y += 3)
+        for (uint32_t x = x0; x < x1; x += 3)
+            n += pixel(p, paint, x, y) != before[y * WIDTH + x];
+    return n;
+}
+
+static void shot(const struct peer *p, const struct shm_paint *paint, uint32_t *out)
+{
+    for (uint32_t y = 0; y < HEIGHT; y++)
+        for (uint32_t x = 0; x < WIDTH; x++)
+            out[y * WIDTH + x] = pixel(p, paint, x, y);
+}
+
+/* The mouse in E1M1: motion turns the view, a click fires the pistol.
+ * The 3D view is the top 336 rows; the status bar's ammo count is at
+ * its left.  Both are measured against the same span left idle, as the
+ * status bar's face and lights change frames unprompted. */
+static void test_doom_mouse(const char *program)
+{
+    char buf[512];
+    const char *wad = find_wad(buf, sizeof buf);
+    if (!wad)
+        return;
+    enum { VIEW_H = 336, AMMO_X1 = 100, AMMO_Y0 = 340, AMMO_Y1 = 380 };
+    const int view_samples = (WIDTH / 3 + 1) * (VIEW_H / 3);
+    const char *args[] = { "-iwad", wad, "-warp", "1", "1", NULL };
+    struct child c;
+    struct peer p;
+    uint32_t *before = malloc(SLOT);
+    CHECK(spawn(&c, program, args) == 0);
+    if (!before || peer_connect(&p, &c) < 0)
+        goto out;
+    struct shm_paint last = { 0 };
+    play_last(&p, 1500, &last); /* past the level's start */
+
+    shot(&p, &last, before);
+    play_last(&p, 600, &last);
+    int idle_view = changed(&p, &last, before, 0, WIDTH, 0, VIEW_H);
+    int idle_ammo = changed(&p, &last, before, 0, AMMO_X1, AMMO_Y0, AMMO_Y1);
+
+    /* About 90 degrees to the right: 2000 units, at 8/65536 of a turn each. */
+    shot(&p, &last, before);
+    for (int i = 0; i < 40; i++)
+        CHECK(send_line(&c, "{\"type\":\"mouse\",\"dx\":50,\"dy\":0,\"buttons\":0}\n") == 0);
+    play_last(&p, 600, &last);
+    int turned = changed(&p, &last, before, 0, WIDTH, 0, VIEW_H);
+    int turn_ammo = changed(&p, &last, before, 0, AMMO_X1, AMMO_Y0, AMMO_Y1);
+
+    /* A click, pressed and released within one tic, fires once. */
+    shot(&p, &last, before);
+    CHECK(send_line(&c, "{\"type\":\"mouse\",\"dx\":0,\"dy\":0,\"buttons\":1}\n"
+                        "{\"type\":\"mouse\",\"dx\":0,\"dy\":0,\"buttons\":0}\n") == 0);
+    play_last(&p, 800, &last);
+    int fired_ammo = changed(&p, &last, before, 0, AMMO_X1, AMMO_Y0, AMMO_Y1);
+
+    printf("real Doom mouse: view changed idle %d, turned %d of %d; ammo changed idle %d, "
+           "turning %d, firing %d\n",
+           idle_view, turned, view_samples, idle_ammo, turn_ammo, fired_ammo);
+    /* Measured: idle about 8% (E1M1's lights flicker), turned about 85%. */
+    CHECK(idle_view < view_samples / 6);
+    CHECK(turned > view_samples / 2 && turned > 5 * idle_view);
+    CHECK(idle_ammo == 0 && turn_ammo == 0);
+    CHECK(fired_ammo > 20);
+
+    /* Held fire, then a reset: Doom sees the button up, and stops. */
+    CHECK(send_line(&c, "{\"type\":\"mouse\",\"dx\":0,\"dy\":0,\"buttons\":1}\n") == 0);
+    play_last(&p, 300, &last);
+    CHECK(send_line(&c, "{\"type\":\"reset\"}\n") == 0);
+    play_last(&p, 1200, &last);
+    shot(&p, &last, before);
+    play_last(&p, 800, &last);
+    CHECK(changed(&p, &last, before, 0, AMMO_X1, AMMO_Y0, AMMO_Y1) == 0);
+
+    CHECK(send_line(&c, "{\"type\":\"quit\"}\n") == 0);
+    peer_ack(&p, last.seq);
+    CHECK(reap(&c, 5000) == 0);
+    munmap((void *)p.region, p.size);
+    close(p.fd);
+out:
+    free(before);
+    cleanup_child(&c);
+}
+
 /* DOOM-07: the game's own quit ends the process.  doomgeneric's I_Quit
  * runs the exit hooks and returns; after a normal game Doom's D_Endoom
  * hook happens to exit, but under -testcontrols it returns, so only our
@@ -1416,18 +1394,17 @@ int main(int argc, char **argv)
     test_socketpair_roundtrip();
     test_keymap();
     test_input();
+    test_input_mouse();
     test_control_parse();
     test_control_stream();
-    test_clamp();
-    test_scale();
     test_frames_in_process();
     char *program = argc > 1 ? realpath(argv[1], NULL) : NULL;
     if (program) {
         test_pattern_end_to_end(program);
-        test_pattern_resize(program);
-        test_pattern_resize_early(program);
+        test_pattern_mouse(program);
         test_exit_paths(program);
         test_doom_end_to_end(program);
+        test_doom_mouse(program);
         test_doom_menu_quit(program);
         free(program);
     } else {

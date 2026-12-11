@@ -19,7 +19,7 @@ OUR_CFLAGS    := $(CFLAGS) -std=c11 -Wall -Wextra -Wpedantic -D_DEFAULT_SOURCE $
 VENDOR_CFLAGS := $(CFLAGS) -std=gnu99 -w -fcommon -DNORMALUNIX -DLINUX -D_DEFAULT_SOURCE $(RES)
 LDLIBS  := -lm
 
-CORE_SRC := src/wire.c src/channel.c src/scale.c src/frames.c src/keymap.c src/input.c src/control.c
+CORE_SRC := src/wire.c src/channel.c src/frames.c src/keymap.c src/input.c src/control.c
 APP_SRC  := $(CORE_SRC) src/session.c src/doom_backend.c src/test_pattern.c src/main.c
 VENDOR_SRC := $(wildcard $(VENDOR)/*.c)
 

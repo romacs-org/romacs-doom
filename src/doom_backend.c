@@ -57,20 +57,35 @@ void I_InitInput(void)
 
 /* Doom's event ring (d_event.c) holds MAXEVENTS - 1 events and overwrites
  * on overflow.  Doom empties it right after each I_GetEvent (BuildNewTic:
- * I_StartTic, then ProcessEvents), so a call posts at most that many;
- * the rest wait in our queue for the next tic. */
+ * I_StartTic, then ProcessEvents), so a call posts at most that many,
+ * one of them kept for the tic's mouse event; the rest wait in our queue
+ * for the next tic.
+ *
+ * G_Responder takes ev_mouse whatever usemouse says (only the
+ * -testcontrols speed box reads it), its motion times
+ * (mouse_sensitivity + 5) / 10: data2 turns, data3 walks. */
 #define DOOM_EVENT_ROOM (64 - 1)
 
 void I_GetEvent(void)
 {
-    struct input_event edges[DOOM_EVENT_ROOM];
+    struct input_event edges[DOOM_EVENT_ROOM - 1];
+    struct input_mouse mouse;
     session_pump(0);
-    int count = input_take(&session.input, edges, DOOM_EVENT_ROOM);
+    int count = input_take(&session.input, edges, DOOM_EVENT_ROOM - 1);
     for (int i = 0; i < count; i++) {
         event_t event = {
             .type = edges[i].pressed ? ev_keydown : ev_keyup,
             .data1 = edges[i].key,
             .data2 = edges[i].typed,
+        };
+        D_PostEvent(&event);
+    }
+    if (input_take_mouse(&session.input, &mouse)) {
+        event_t event = {
+            .type = ev_mouse,
+            .data1 = mouse.buttons,
+            .data2 = mouse.dx,
+            .data3 = mouse.dy,
         };
         D_PostEvent(&event);
     }

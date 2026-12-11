@@ -8,7 +8,7 @@ time as an optional external service, following Romacs's `CONTRACT.md`.
 ```
 Romacs                                        romacs-game-doom
 ──────                                        ────────────────
-lisp/romacs-doom.el ── stdin: key edges (NDJSON) ──▶ session ── input ──▶ Doom
+lisp/romacs-doom.el ── stdin: keys, mouse (NDJSON) ▶ session ── input ──▶ Doom
                     ◀─ stdout: one ready line ────
 display runtime ◀──── frame socket: romacs-record ── frames ◀── DG_DrawFrame
                       surface-frames v1, memfd
@@ -38,7 +38,8 @@ romacs --batch -l romacs-lint -f romacs-lint-batch --root ROMACS-TREE \
 
 `make test-lisp EMACS=romacs` (or a GNU Emacs) runs the Lisp tests. They
 drive the real program through its whole lifecycle, with Romacs's surface
-functions stubbed out.
+and pointer functions stubbed out and its input functions called as
+Romacs calls them.
 
 ## Play
 
@@ -51,21 +52,15 @@ Then run `M-x romacs-doom`. Use `C-u M-x romacs-doom` to choose the WAD.
 `M-x romacs-doom-fullscreen` starts it fullscreen, as does `M-x romacs-doom`
 when `romacs-doom-start-fullscreen` is set.
 
-The game fills its window, less one column at the right: a line as wide as
-the window would be truncated, showing only `$`. Romacs draws a surface's pixels 1:1 in device
-pixels, so the game is told the window's size in device pixels, HiDPI scale
-included, and again whenever that size settles on a new value. It fits its
-640×400 picture inside, as large as fits with its shape kept, centred, with
-black bars where the shapes differ. It is fitted again when the window's
-size changes, when another window showing the game is selected, and when the
-frame gets the focus back, which it may on a monitor of another scale. Pixels are scaled by nearest neighbour, so
-they stay square and sharp. `C-c C-f` shows the game alone, with no header,
-mode line, pane header or other windows, filling the Romacs frame edge to
-edge. It also sets the frame's `fullscreen` parameter; where the window
-manager owns fullscreen (a tiling one such as Hyprland), use its key to
-make the frame fill the monitor. `C-c C-f` again, `C-c
-C-q`, or killing the buffer puts the windows, header and frame back as they
-were.
+The game fills its window. Its frames are always Doom's own 640×400, and
+Romacs scales them to the window on the GPU: as large as fits, at the 4:3
+shape Doom was drawn for (`romacs-doom-aspect`; 1.6 shows the pixels
+square), centred on black, scaled by nearest neighbour so the pixels stay
+sharp. When several windows show the game, its surface takes the smallest
+width and height among them, so each shows the whole picture. `C-c C-f`
+shows the game alone, with no header, mode line, pane header or other
+windows, and makes the frame fullscreen. `C-c C-f` again, `C-c C-q`, or
+killing the buffer puts the windows, header and frame back as they were.
 
 The program comes from `romacs-doom-program`. If that is unset, it is looked
 for on `exec-path`, then beside the Lisp file. The WAD comes from
@@ -80,6 +75,10 @@ saves there.
 
 | Keys | Doom |
 |---|---|
+| Mouse, once captured | turn |
+| Left button | fire |
+| Right button | strafe (with mouse motion), use (double-click) |
+| Middle button | forward |
 | Arrows, W/S | move, turn |
 | A/D | strafe |
 | Ctrl, F | fire |
@@ -89,6 +88,7 @@ saves there.
 | 1–9 | weapons |
 | Enter, Escape, Tab | menu, back, map |
 | F1–F12 | help, save, load, ... |
+| `C-c C-m` | capture the mouse, and give it back |
 | `C-c C-f` | fullscreen, and back |
 | `C-c C-q` | end the game |
 
@@ -96,11 +96,18 @@ Every letter also types itself, so the cheats work. A key the game uses does
 nothing as an Emacs key, on its own or with Control, Meta or Shift held, so
 firing, strafing and running never kill text, start a search, set the mark or
 take a prefix argument. Only `C-x`, `M-x`, `C-g` and the `C-c` keys keep their
-usual meaning. Every held key is released when the game loses
-the keyboard: when its window shows another buffer or is deselected, or when
-the frame loses focus. Key edges that arrive while no game is shown go to
-whatever handled `romacs-key-edge` before Doom did. That handler is bound
-again when the last Doom buffer goes.
+usual meaning.
+
+A left click on the game captures the pointer for mouselook (the click
+itself does not fire); the header line says `mouse: locked`, or `click to
+aim` when it is free. Captured, sideways motion turns the view, scaled by
+`romacs-doom-mouse-sensitivity` (3.0). Up and down does nothing, as in
+modern Doom, unless `romacs-doom-mouse-novert` is nil: then it walks, as
+vanilla Doom did. `C-c C-m` captures the mouse and gives it back.
+
+Every held key and button is let go, and the pointer given back, when the
+game loses the keyboard: when its window shows another buffer or is
+deselected, when the frame loses focus, or when the capture is lost.
 
 ## How it works
 
@@ -120,20 +127,26 @@ stderr. The program then reads these lines:
 
 ```json
 {"type":"key","code":"KeyW","pressed":true,"repeat":false}
+{"type":"mouse","dx":12.5,"dy":0,"buttons":1}
 {"type":"reset"}
-{"type":"resize","width":1920,"height":1080}
 {"type":"quit"}
 ```
 
-`resize` gives the size to paint, in device pixels. Each edge is kept between
-64 and 8192, and past 8 Mi pixels (two frames must fit romacs-record's 64 MiB
-region, which 3840×2160 does) both edges shrink by one factor.
-`romacs-doom.el` applies the same bounds, so its surface is always the size
-of the frames.
+`mouse` is relative motion since the last one, whole or fractional, either
+sign, and the mask of buttons held in Doom's bits: 1 fire, 2 strafe, 4
+forward. Doom takes one mouse event a tic, its motion assigned rather than
+added, so the program adds motion up between tics and posts one `ev_mouse`
+a tic. Fractions carry to the next tic, so slow aiming is smooth, and a tic's
+turn is bounded to 2048 units (90°), as Doom's 16-bit turn would otherwise
+wrap. A button pressed and released within one tic is still down for that
+tic, so a quick click fires. Doom's `usemouse` is 0 in doomgeneric, but only
+the `-testcontrols` speed box reads it; `G_Responder` takes `ev_mouse`
+regardless, times `(mouse_sensitivity + 5) / 10`, 1 by default.
 
 `code` is a W3C `KeyboardEvent.code`. A repeat of a held key sends another
 key-down. A repeat of a key that isn't held, for example after a `reset`, is
-dropped. `reset` releases exactly the keys that are held. The input queue
+dropped. `reset` releases exactly the keys that are held, and every mouse
+button. The input queue
 always keeps room for those releases, and Doom gets at most 63 events a tic
 (its event ring holds 63), so no release is ever lost. Malformed lines, and lines over 1 KiB, are reported on stderr
 and ignored.
@@ -154,28 +167,24 @@ only if the file there is still the socket it bound.
   `(5, 1, 1, "surface-frames")`. A peer that has a different framing hash or
   lacks surface-frames v1 is refused.
 - **`REGION_MAP` (5/1).** `region_id u64, size u64`. It carries one memfd as
-  `SCM_RIGHTS` on its first byte. The region is two W×H×4 slots, 640×400 until
-  a `resize`, sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`, because
-  romacs-record's region reader refuses a region that could be resized. A
-  `resize` maps a new region under the next id (2, 3, ...), then unmaps the
-  old one. Before Romacs connects, the new region simply becomes the first.
+  `SCM_RIGHTS` on its first byte. The region, id 1, is two 640×400×4 slots
+  (2 MB), made once and never resized, sealed with `F_SEAL_SHRINK |
+  F_SEAL_GROW | F_SEAL_SEAL`, because romacs-record's region reader refuses
+  a region that could be resized.
 - **`SHM_PAINT` (5/3).** `producer u64 (1), seq u64 (1, 2, ...), region_id u64,
   offset u64, width u32, height u32, stride u32, format u32`, 48 bytes.
   `format` is 2, `BGRA8_SRGB`. doomgeneric's `0x00RRGGBB` words with alpha
   set are already B, G, R, A in memory.
 - **`ACK` (5/5).** Sent by Romacs: `producer u64, seq u64`.
-- **`REGION_UNMAP` (5/2).** `region_id u64`. Sent after a resize's new map,
-  and on a clean exit.
+- **`REGION_UNMAP` (5/2).** `region_id u64`. Sent on a clean exit.
 
 At most one paint is in flight at a time. A new frame goes into the slot
 Romacs is not reading. Frames that arrive before the ACK replace that staged
 frame, which is painted as soon as the ACK arrives. The game loop never waits
 for Romacs. A frame equal to the last one is not painted again. Doom draws
 about twice per tic, so this halves the paints while playing, and a paused
-game or a menu sends almost none. The margins of a fresh region are made
-black once. Each frame then writes only the picture: one scaled row per
-distinct source row, with repeated rows copied. A 3840×2160 frame takes
-about 2 ms.
+game or a menu sends almost none. A frame is copied into its slot with
+alpha set; scaling to the window is Romacs's, on the GPU.
 
 ### Lifetime
 
@@ -200,14 +209,13 @@ the surface and the stream, and deletes the private socket directory under
 |---|---|
 | `src/wire.[ch]` | romacs-record header and hello, surface-frames payloads (pure) |
 | `src/channel.[ch]` | `sendmsg`/`recvmsg` with `SCM_RIGHTS`, bounded record decoder |
-| `src/frames.[ch]` | the producer: socket, sealed regions, resize, paint/ACK flow |
-| `src/scale.[ch]` | the picture fitted into the output: lookup tables, blit (pure) |
-| `src/keymap.[ch]`, `src/input.[ch]` | key codes to Doom keys, held-key tracking |
+| `src/frames.[ch]` | the producer: socket, the sealed region, paint/ACK flow |
+| `src/keymap.[ch]`, `src/input.[ch]` | key codes to Doom keys, held-key tracking, mouse motion and buttons per tic |
 | `src/control.[ch]` | the NDJSON parser and line reader (pure) |
 | `src/session.[ch]` | poll loop, signals, the ready line, clean exit |
 | `src/doom_backend.c` | doomgeneric's `DG_*` hooks and `I_GetEvent` |
 | `src/test_pattern.c` | `--test-pattern`: an animated frame source that needs no WAD |
-| `lisp/romacs-doom.el` | the mode, the commands, key routing, sizing, fullscreen, lifecycle |
+| `lisp/romacs-doom.el` | the mode, the commands, key and pointer routing, sizing, fullscreen, lifecycle |
 | `vendor/doomgeneric/` | the engine (see `VENDORED.md`) |
 
 ### Romacs functions used
@@ -220,21 +228,28 @@ the surface and the stream, and deletes the private socket directory under
   there is no display.
 - `(romacs-surface-detach-stream STREAM)`
 - `(romacs-surface-destroy ID)`
-- `(romacs-device-scale FRAME)`, device pixels per frame pixel. Without it the
-  scale is taken as 1.
+- `(romacs-surface-capture-pointer ID)`: lock and hide the pointer over
+  surface ID, its motion relative; the answer comes as a `capture` event.
+- `(romacs-surface-release-pointer)`
 
-These are defined in Romacs's `crates/romacs-vm/src/prims/surface.rs`.
+The surface is shown with the display property
+`(surface :id ID :width W :height H :fit contain :aspect A :filter nearest)`
+on a character with a black background, which shows in the bars around the
+picture.
 
-It also relies on key edges, which Romacs does not have yet. The form it
-assumes is:
+Input comes through two buffer-local functions of Romacs's
+`lisp/vm/keyboard.el`:
 
-- `romacs-key-edge-events`, which is buffer-local.
-- `romacs-key-edge` events on `special-event-map`, of the form
-  `(romacs-key-edge CODE PRESSED REPEAT MODS)`, or `(romacs-key-edge reset)`
-  when focus is lost.
+- `romacs-key-edge-function`, called `(CODE PRESSED REPEAT MODIFIERS)` for
+  each physical key press and release while the buffer's window is
+  selected: CODE the W3C code string, or `reset` when every key was let go.
+  `romacs-key-edge-events` is set too.
+- `romacs-surface-pointer-function`, called `(ID KIND U V DATA MODIFIERS)`:
+  KIND `down` or `up` with DATA the button 1–5, `relative` with DATA
+  `(DX . DY)` in pixels, down positive, `capture` with DATA `active`,
+  `released` or `(failed REASON)`, and `reset`.
 
-If any of these is missing, `M-x romacs-doom` says that this Romacs cannot
-show external surfaces.
+If any of these is missing, `M-x romacs-doom` says this Romacs is too old.
 
 ## Licence
 

@@ -1,8 +1,9 @@
 /* test_pattern.c: a WAD-free frame source for smoke tests.
  *
  * An animated plasma over a checkerboard at 35 frames a second, with a
- * white square the arrow keys (or WASD) move: it shows frames and key
- * edges both reach the program, over the same protocol as Doom. */
+ * white square the arrow keys (or WASD) and the mouse move: it shows
+ * frames, key edges and mouse motion all reach the program, over the
+ * same protocol as Doom. */
 #include "test_pattern.h"
 
 #include <math.h>
@@ -58,8 +59,10 @@ void test_pattern_run(uint32_t width, uint32_t height)
             case KEY_DOWNARROW: dy = d; break;
             }
         }
-        sx = (sx + dx * 4 + (int)width) % (int)width;
-        sy = (sy + dy * 4 + (int)height) % (int)height;
+        struct input_mouse mouse = { 0 };
+        input_take_mouse(&session.input, &mouse);
+        sx = ((sx + dx * 4 + mouse.dx) % (int)width + (int)width) % (int)width;
+        sy = ((sy + dy * 4 + mouse.dy) % (int)height + (int)height) % (int)height;
         render(pixels, width, height, (frame - start) / 1000.0, sx, sy);
         session_present(pixels);
         int spent = (int)(session_ticks_ms() - frame);

@@ -1,6 +1,6 @@
 /* session.h: one run of the program, between Romacs and a frame source.
  *
- * Owns the frame socket, the key state and the control channel.  The
+ * Owns the frame socket, the key and mouse state and the control channel.  The
  * frame source (Doom or the test pattern) calls session_pump whenever it
  * may wait, and session_present for each frame.  The session ends the
  * process, cleanly, when stdin ends, the frame socket closes, a quit

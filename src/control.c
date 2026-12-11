@@ -1,6 +1,8 @@
 /* control.c: the NDJSON control channel on stdin. */
 #include "control.h"
 
+#include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* A cursor over one line of JSON. */
@@ -72,28 +74,26 @@ static bool scan_string(struct scan *s, char *out, size_t cap)
     return true;
 }
 
-/* A number; *UINT set when it is a whole number that fits 32 bits. */
-static bool scan_number(struct scan *s, bool *is_uint, uint32_t *uint)
+/* A JSON number into *NUMBER, finite. */
+static bool scan_number(struct scan *s, double *number)
 {
-    const char *start = s->at;
-    uint64_t v = 0;
-    *is_uint = true;
+    char text[32];
+    size_t n = 0;
     while (s->at < s->end && strchr("+-0123456789.eE", *s->at)) {
-        char c = *s->at++;
-        if (c < '0' || c > '9' || v > UINT32_MAX)
-            *is_uint = false;
-        else
-            v = v * 10 + (uint64_t)(c - '0');
+        if (n + 1 >= sizeof text)
+            return false;
+        text[n++] = *s->at++;
     }
-    *is_uint = *is_uint && s->at > start && v <= UINT32_MAX;
-    *uint = (uint32_t)v;
-    return s->at > start;
+    text[n] = '\0';
+    char *end;
+    *number = n ? strtod(text, &end) : 0;
+    return n && end == text + n && isfinite(*number);
 }
 
-enum value_kind { VALUE_STRING, VALUE_TRUE, VALUE_FALSE, VALUE_UINT, VALUE_OTHER };
+enum value_kind { VALUE_STRING, VALUE_TRUE, VALUE_FALSE, VALUE_NUMBER, VALUE_OTHER };
 
 static bool scan_value(struct scan *s, enum value_kind *kind, char *out, size_t cap,
-                       uint32_t *uint)
+                       double *number)
 {
     skip_space(s);
     if (s->at < s->end && *s->at == '"') {
@@ -108,22 +108,19 @@ static bool scan_value(struct scan *s, enum value_kind *kind, char *out, size_t 
         *kind = VALUE_FALSE;
         return true;
     }
-    *kind = VALUE_OTHER;
-    if (take_word(s, "null"))
+    if (take_word(s, "null")) {
+        *kind = VALUE_OTHER;
         return true;
-    bool is_uint;
-    if (!scan_number(s, &is_uint, uint))
-        return false;
-    if (is_uint)
-        *kind = VALUE_UINT;
-    return true;
+    }
+    *kind = VALUE_NUMBER;
+    return scan_number(s, number);
 }
 
 int control_parse(const char *line, size_t len, struct control_msg *msg)
 {
     struct scan s = { line, line + len };
     char type[16] = "";
-    bool has_code = false, has_pressed = false, has_width = false, has_height = false;
+    bool has_code = false, has_pressed = false, has_buttons = false;
     memset(msg, 0, sizeof *msg);
     if (!take(&s, '{'))
         return -1;
@@ -131,7 +128,7 @@ int control_parse(const char *line, size_t len, struct control_msg *msg)
         do {
             char key[32], value[CONTROL_MAX_CODE];
             enum value_kind kind;
-            uint32_t number = 0;
+            double number = 0;
             if (!scan_string(&s, key, sizeof key) || !take(&s, ':')
                 || !scan_value(&s, &kind, value, sizeof value, &number))
                 return -1;
@@ -153,16 +150,17 @@ int control_parse(const char *line, size_t len, struct control_msg *msg)
                 } else {
                     msg->repeat = kind == VALUE_TRUE;
                 }
-            } else if (strcmp(key, "width") == 0 || strcmp(key, "height") == 0) {
-                if (kind != VALUE_UINT)
+            } else if (strcmp(key, "dx") == 0 || strcmp(key, "dy") == 0) {
+                if (kind != VALUE_NUMBER)
                     return -1;
-                if (key[0] == 'w') {
-                    msg->width = number;
-                    has_width = true;
-                } else {
-                    msg->height = number;
-                    has_height = true;
-                }
+                number = fmax(-CONTROL_MAX_MOTION, fmin(CONTROL_MAX_MOTION, number));
+                *(key[1] == 'x' ? &msg->dx : &msg->dy) = number;
+            } else if (strcmp(key, "buttons") == 0) {
+                if (kind != VALUE_NUMBER || number != floor(number) || number < 0
+                    || number > CONTROL_MAX_BUTTONS)
+                    return -1;
+                msg->buttons = (uint32_t)number;
+                has_buttons = true;
             }
         } while (take(&s, ','));
         if (!take(&s, '}'))
@@ -173,10 +171,10 @@ int control_parse(const char *line, size_t len, struct control_msg *msg)
         return -1;
     if (strcmp(type, "key") == 0 && has_code && has_pressed)
         msg->type = CONTROL_KEY;
+    else if (strcmp(type, "mouse") == 0 && has_buttons)
+        msg->type = CONTROL_MOUSE;
     else if (strcmp(type, "reset") == 0)
         msg->type = CONTROL_RESET;
-    else if (strcmp(type, "resize") == 0 && has_width && has_height)
-        msg->type = CONTROL_RESIZE;
     else if (strcmp(type, "quit") == 0)
         msg->type = CONTROL_QUIT;
     else

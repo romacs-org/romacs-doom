@@ -2,9 +2,10 @@
  *
  * One flat JSON object per line:
  *   {"type":"key","code":"KeyW","pressed":true,"repeat":false}
- *   {"type":"reset"}
- *   {"type":"resize","width":1920,"height":1080}   device pixels
+ *   {"type":"mouse","dx":12.5,"dy":0,"buttons":1}   relative motion, buttons held
+ *   {"type":"reset"}   release every key and mouse button
  *   {"type":"quit"}
+ * Mouse buttons are Doom's bits: 0 fire, 1 strafe, 2 forward.
  * Unknown keys are ignored; anything else on a line makes it malformed. */
 #ifndef ROMACS_DOOM_CONTROL_H
 #define ROMACS_DOOM_CONTROL_H
@@ -15,11 +16,14 @@
 
 #define CONTROL_MAX_LINE 1024
 #define CONTROL_MAX_CODE 32
+/* A mouse message's motion is bounded to this, either way, per axis. */
+#define CONTROL_MAX_MOTION 1e6
+#define CONTROL_MAX_BUTTONS 0xffu
 
 enum control_type {
     CONTROL_KEY,
+    CONTROL_MOUSE,
     CONTROL_RESET,
-    CONTROL_RESIZE,
     CONTROL_QUIT,
 };
 
@@ -28,7 +32,8 @@ struct control_msg {
     char code[CONTROL_MAX_CODE];
     bool pressed;
     bool repeat;
-    uint32_t width, height; /* a resize's, unbounded: frames_clamp_size bounds them */
+    double dx, dy;     /* a mouse message's, within +-CONTROL_MAX_MOTION */
+    uint32_t buttons;  /* at most CONTROL_MAX_BUTTONS */
 };
 
 /* Parse LINE of LEN bytes (no newline).  0, or -1 when malformed. */
