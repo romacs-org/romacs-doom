@@ -49,7 +49,7 @@ struct input {
     unsigned buttons;           /* the mask held */
     unsigned clicked;           /* buttons pressed since the last take */
     unsigned buttons_posted;    /* the mask Doom last saw */
-    bool must_post;             /* post the buttons, even unchanged: a reset */
+    bool must_post;             /* post the buttons, even unchanged: a reset, a resync */
 };
 
 void input_init(struct input *input);
@@ -67,6 +67,8 @@ bool input_pop(struct input *input, struct input_event *event);
 /* Up to MAX of the oldest events into OUT, oldest first; the rest stay
  * queued.  Returns how many. */
 int input_take(struct input *input, struct input_event *out, int max);
+/* Tell Doom the buttons held again, as after a reset but holding them. */
+void input_resync_mouse(struct input *input);
 /* This tic's mouse events, at most INPUT_MOUSE_EVENTS, into OUT: none
  * when Doom need not hear of the mouse, one of motion, or, when the
  * buttons changed, all up first if any went up (or a reset asks it),

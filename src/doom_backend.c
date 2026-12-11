@@ -8,6 +8,7 @@
 
 #include "doomgeneric.h"
 #include "d_event.h"
+#include "doomstat.h"
 #include "i_system.h"
 
 #include "doom_backend.h"
@@ -66,6 +67,9 @@ void I_InitInput(void)
  * (mouse_sensitivity + 5) / 10: data2 turns, data3 walks. */
 #define DOOM_EVENT_ROOM (64 - 1)
 
+/* Whether the menu was open at the last I_GetEvent. */
+static boolean menu_was_open;
+
 void I_GetEvent(void)
 {
     struct input_event edges[DOOM_EVENT_ROOM - INPUT_MOUSE_EVENTS];
@@ -80,6 +84,11 @@ void I_GetEvent(void)
         };
         D_PostEvent(&event);
     }
+    /* The open menu took the mouse events with a button down, so play
+     * may have missed a button still held: tell it again. */
+    if (menu_was_open && !menuactive)
+        input_resync_mouse(&session.input);
+    menu_was_open = menuactive;
     count = input_take_mouse(&session.input, mice);
     for (int i = 0; i < count; i++) {
         event_t event = {

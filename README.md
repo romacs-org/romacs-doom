@@ -151,6 +151,8 @@ strafe down, as a menu key, and play never sees it; an event with
 nothing down and no motion it passes on. So a change of buttons goes
 without motion, which waits a tic, and when any button goes up, or a
 `reset` came, an all-up event goes first, then the buttons still held.
+As the menu closes, the buttons held are posted again, as play may have
+missed one the menu took.
 A button pressed and released within one tic is still down for that
 tic, so a quick click fires. Doom's `usemouse` is 0 in doomgeneric, but only
 the `-testcontrols` speed box reads it; `G_Responder` takes `ev_mouse`

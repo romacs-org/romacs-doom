@@ -112,6 +112,11 @@ static int take_buttons(struct input *input, unsigned buttons, struct input_mous
     return n;
 }
 
+void input_resync_mouse(struct input *input)
+{
+    input->must_post = true;
+}
+
 int input_take_mouse(struct input *input, struct input_mouse *out)
 {
     /* A press Doom saw down already, let go and pressed again within the

@@ -498,6 +498,10 @@ static void test_input_mouse_reset(void)
     input_mouse(&in, 0, 0, 2);
     TIC(&in, "0:0:0 2:0:0");
     TIC(&in, "");
+    /* DOOM-10: a resync, as the menu closes, tells Doom again. */
+    input_resync_mouse(&in);
+    TIC(&in, "0:0:0 2:0:0");
+    TIC(&in, "");
 }
 
 static int parse(const char *line, struct control_msg *msg)
@@ -1339,11 +1343,14 @@ static void level_play(struct level *l, int ms)
         peer_ack(&l->p, l->last.seq);
 }
 
-/* Start Doom in E1M1 and play past the level's start.  0, or -1 with
- * nothing to free but level_end's. */
-static int level_start(struct level *l, const char *program, const char *wad)
+/* Start Doom in E1M1, recording the demo DEMO.lmp unless DEMO is NULL,
+ * and play past the level's start.  0, or -1 with nothing to free but
+ * level_end's. */
+static int level_start(struct level *l, const char *program, const char *wad, const char *demo)
 {
-    const char *args[] = { "-iwad", wad, "-warp", "1", "1", NULL };
+    const char *args[] = { "-iwad", wad, "-warp", "1", "1", "-longtics", "-record", demo, NULL };
+    if (!demo)
+        args[5] = NULL;
     memset(l, 0, sizeof *l);
     l->before = malloc(SLOT);
     CHECK(spawn(&l->c, program, args) == 0);
@@ -1418,7 +1425,7 @@ static void level_send(struct level *l, const char *lines)
 static void test_doom_mouse(const char *program, const char *wad)
 {
     struct level l;
-    bool up = level_start(&l, program, wad) == 0;
+    bool up = level_start(&l, program, wad, NULL) == 0;
     if (up) {
         level_shot(&l);
         level_play(&l, 600);
@@ -1490,7 +1497,7 @@ static void menu_case(struct level *l, const char *name, const char *hold, const
 static void test_doom_menu_release(const char *program, const char *wad)
 {
     struct level l;
-    bool up = level_start(&l, program, wad) == 0;
+    bool up = level_start(&l, program, wad, NULL) == 0;
     if (up) {
         menu_case(&l, "release moving", MOUSE(0, 1), MOUSE(200, 0), "");
         menu_case(&l, "release moving, reset", MOUSE(0, 1), MOUSE(200, 0), RESET);
@@ -1505,7 +1512,7 @@ static void test_doom_menu_release(const char *program, const char *wad)
 static void test_doom_button_edges(const char *program, const char *wad)
 {
     struct level l;
-    bool up = level_start(&l, program, wad) == 0;
+    bool up = level_start(&l, program, wad, NULL) == 0;
     if (up) {
         level_send(&l, MOUSE(0, 1));
         CHECK(firing_for(&l, 600));
@@ -1514,6 +1521,61 @@ static void test_doom_button_edges(const char *program, const char *wad)
         menu_case(&l, "reset and strafe in a tic", MOUSE(0, 1), RESET MOUSE(0, 2), "");
     }
     level_end(&l, up);
+}
+
+/* Of the demo NAME.lmp in DIR, recorded with -longtics (a 13-byte
+ * header, then forward, side, turn as two bytes, buttons a tic, then
+ * 0x80), the tics that turned and those that strafed. */
+static void demo_moves(const char *dir, const char *name, int *turned, int *strafed)
+{
+    char path[160];
+    uint8_t demo[1 << 16];
+    snprintf(path, sizeof path, "%s/%s.lmp", dir, name);
+    FILE *f = fopen(path, "rb");
+    size_t n = f ? fread(demo, 1, sizeof demo, f) : 0;
+    if (f)
+        fclose(f);
+    CHECK(n > 13 && demo[n - 1] == 0x80);
+    *turned = *strafed = 0;
+    for (size_t at = 13; at + 5 <= n; at += 5) {
+        *turned += demo[at + 2] != 0 || demo[at + 3] != 0;
+        *strafed += demo[at + 1] != 0;
+    }
+}
+
+/* DOOM-10: fire and strafe held, the menu opened, fire let go, the menu
+ * closed, the Left Arrow held.  The open menu took the event with strafe
+ * still down, so play must hear of it again as the menu closes: fire
+ * stops, and the arrow strafes, never turns.  Doom's demo of the game
+ * tells which, tic by tic; it is written as Doom quits, which ends in
+ * I_Error's "Demo recorded". */
+static void test_doom_strafe_after_menu(const char *program, const char *wad)
+{
+    struct level l;
+    bool up = level_start(&l, program, wad, "strafe") == 0;
+    if (up) {
+        level_send(&l, MOUSE(0, 3));
+        CHECK(firing_for(&l, 600));
+        level_send(&l, TAP("Escape"));
+        level_play(&l, 300);
+        level_send(&l, MOUSE(0, 2));
+        level_play(&l, 300);
+        level_send(&l, TAP("Escape"));
+        level_play(&l, 1200);
+        CHECK(!firing_for(&l, 1000));
+        level_send(&l, KEY("ArrowLeft", "true"));
+        level_play(&l, 300);
+        level_send(&l, KEY("ArrowLeft", "false") MOUSE(0, 0) "{\"type\":\"quit\"}\n");
+        level_play(&l, 300);
+        CHECK(reap(&l.c, 5000) >= 0);
+        int turned, strafed;
+        demo_moves(l.c.dir, "strafe", &turned, &strafed);
+        printf("real Doom arrow after the menu: %d tics turned, %d strafed\n", turned, strafed);
+        CHECK(turned == 0 && strafed > 0);
+        munmap((void *)l.p.region, l.p.size);
+        close(l.p.fd);
+    }
+    level_end(&l, false);
 }
 
 /* DOOM-07: the game's own quit ends the process.  doomgeneric's I_Quit
@@ -1571,6 +1633,7 @@ int main(int argc, char **argv)
             test_doom_mouse(program, wad);
             test_doom_menu_release(program, wad);
             test_doom_button_edges(program, wad);
+            test_doom_strafe_after_menu(program, wad);
         }
         test_doom_menu_quit(program);
         free(program);
