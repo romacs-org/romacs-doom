@@ -51,9 +51,11 @@ $(BUILD)/src $(BUILD)/vendor $(BUILD)/tests:
 test: $(PROGRAM) $(BUILD)/tests/test_protocol
 	$(BUILD)/tests/test_protocol ./$(PROGRAM)
 
-# The Lisp side, in Romacs (EMACS=romacs) or a GNU Emacs.
+# The Lisp side, in Romacs (EMACS=romacs) or a GNU Emacs.  LISP_PATH adds
+# directories to load from, such as one with Romacs's romacs-surface.el.
 test-lisp: $(PROGRAM)
-	$(EMACS) --batch -Q -L lisp -l tests/romacs-doom-tests.el -f ert-run-tests-batch-and-exit
+	$(EMACS) --batch -Q -L lisp $(addprefix -L ,$(LISP_PATH)) -l tests/romacs-doom-tests.el \
+	  -f ert-run-tests-batch-and-exit
 
 install: $(PROGRAM)
 	install -Dm755 $(PROGRAM) $(DESTDIR)$(BINDIR)/$(PROGRAM)

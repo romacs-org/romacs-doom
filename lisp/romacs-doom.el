@@ -35,7 +35,7 @@
 ;; and releases (W3C key codes), which the game needs to stop walking,
 ;; and `romacs-surface-pointer-function' gets the mouse on the game.  A
 ;; click captures the pointer for mouselook: motion then turns, the left
-;; button fires, the right strafes; C-c C-m toggles the capture.  Every
+;; button fires, the right strafes; C-c m toggles the capture.  Every
 ;; key the game may use, alone or with Control, Meta or Shift held (fire,
 ;; strafe, run), is bound to `ignore' in the buffer, so playing neither
 ;; edits, searches, sets the mark nor beeps; C-x, M-x and C-g work as
@@ -50,6 +50,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'romacs-key-hint nil t)
+(require 'romacs-surface nil t)
 
 ;;;; Options
 
@@ -97,7 +98,7 @@ nil searches `romacs-doom-data-directory', then
   :group 'romacs-doom)
 
 (defcustom romacs-doom-start-fullscreen nil
-  "Whether `romacs-doom' starts the game fullscreen.
+  "Whether `romacs-doom' starts a new game fullscreen.
 \\[romacs-doom-toggle-fullscreen] in the game toggles it."
   :type 'boolean
   :group 'romacs-doom)
@@ -184,9 +185,9 @@ romacs-game-doom repository, put a WAD in %s, or set `romacs-doom-wad'"
 (declare-function romacs-surface-bind "crates/romacs-vm/src/prims/surface.rs" (stream producer))
 (declare-function romacs-surface-detach-stream "crates/romacs-vm/src/prims/surface.rs" (stream))
 (declare-function romacs-surface-destroy "crates/romacs-vm/src/prims/surface.rs" (id))
-;; The pointer primitives are new with the pointer capture; no file named yet.
-(declare-function romacs-surface-capture-pointer nil (id))
-(declare-function romacs-surface-release-pointer nil ())
+(declare-function romacs-surface-capture-pointer "crates/romacs-vm/src/prims/surface.rs" (id))
+(declare-function romacs-surface-release-pointer "crates/romacs-vm/src/prims/surface.rs" ())
+(declare-function romacs-surface-view-toggle-fullscreen "romacs-surface" ())
 (defvar romacs-key-edge-function)
 (defvar romacs-surface-pointer-function)
 
@@ -201,6 +202,7 @@ romacs-game-doom repository, put a WAD in %s, or set `romacs-doom-wad'"
        (fboundp 'romacs-surface-destroy)
        (fboundp 'romacs-surface-capture-pointer)
        (fboundp 'romacs-surface-release-pointer)
+       (fboundp 'romacs-surface-view-mode)
        (boundp 'romacs-key-edge-function)
        (boundp 'romacs-surface-pointer-function)))
 
@@ -232,11 +234,6 @@ romacs-game-doom repository, put a WAD in %s, or set `romacs-doom-wad'"
 (defvar-local romacs-doom--captured nil "Whether the game has the pointer.")
 (defvar-local romacs-doom--buttons 0
   "The mouse buttons held in the game, as Doom's bits.")
-(defvar-local romacs-doom--fullscreen nil
-  "While fullscreen, what to restore: (WINDOW-CONFIGURATION FRAME
-FULLSCREEN LOCALS), FULLSCREEN the frame's parameter before, LOCALS as
-`romacs-doom--save-locals' gives them.")
-
 (defun romacs-doom--live-p (buffer)
   "Whether BUFFER is a Doom buffer whose game runs."
   (and (buffer-live-p buffer)
@@ -470,7 +467,7 @@ is ESC, the prefix of every Meta key."
       (define-key map (vector event) #'ignore))
     (define-key map (kbd "C-c C-q") #'romacs-doom-quit)
     (define-key map (kbd "C-c C-f") #'romacs-doom-toggle-fullscreen)
-    (define-key map (kbd "C-c C-m") #'romacs-doom-toggle-mouse-capture)
+    (define-key map (kbd "C-c m") #'romacs-doom-toggle-mouse-capture)
     map)
   "Keymap of `romacs-doom-mode'.")
 
@@ -497,8 +494,10 @@ is ESC, the prefix of every Meta key."
 
 (defalias 'romacs-doom--parent-mode
   (if (fboundp 'romacs-surface-view-mode) 'romacs-surface-view-mode 'special-mode)
-  "The mode `romacs-doom-mode' derives from: Romacs's surface view, where
-there is one.")
+  "The mode `romacs-doom-mode' derives from: Romacs's surface view, which
+hides the cursor, fringes and scroll bars, lets a click capture the
+pointer, and gives fullscreen; `special-mode' where there is none, as in
+a GNU Emacs running the tests.")
 
 (define-derived-mode romacs-doom-mode romacs-doom--parent-mode "Doom"
   "Major mode of a buffer showing Doom.
@@ -507,20 +506,8 @@ click captures the pointer for mouselook.  C-x, M-x and C-g work as
 usual.
 
 \\{romacs-doom-mode-map}"
-  (setq-local romacs-key-edge-events t)
   (setq-local romacs-key-edge-function #'romacs-doom--key-edge)
   (setq-local romacs-surface-pointer-function #'romacs-doom--pointer)
-  ;; Nothing but the game: no cursor, fringes, scroll bars or scrolling.
-  (setq-local cursor-type nil)
-  (setq-local truncate-lines t)
-  (setq-local auto-hscroll-mode nil)
-  (setq-local scroll-margin 0)
-  (setq-local display-line-numbers nil)
-  (setq-local make-cursor-line-fully-visible nil)
-  (setq-local left-fringe-width 0)
-  (setq-local right-fringe-width 0)
-  (setq-local vertical-scroll-bar nil)
-  (setq-local horizontal-scroll-bar nil)
   (setq-local header-line-format '(:eval (romacs-doom--header-line)))
   (add-hook 'kill-buffer-hook #'romacs-doom--teardown nil t)
   (add-hook 'change-major-mode-hook #'romacs-doom--teardown nil t)
@@ -610,8 +597,6 @@ quit and its process no longer reports to this buffer.  The window hooks
 go with the last Doom buffer."
   (let ((buffer (current-buffer))
         (process romacs-doom--process))
-    (when romacs-doom--fullscreen
-      (romacs-doom--leave-fullscreen))
     (romacs-doom--stop buffer)
     (when process
       (process-put process 'romacs-doom-buffer nil))
@@ -654,67 +639,13 @@ go with the last Doom buffer."
 
 ;;;; Fullscreen
 
-(defvar romacs-pane-header)
-
-(defconst romacs-doom--fullscreen-hides
-  '(header-line-format mode-line-format romacs-pane-header)
-  "The buffer's chrome fullscreen hides: each set to nil while it lasts.")
-
-(defun romacs-doom--save-locals (variables)
-  "The current buffer's VARIABLES, to restore: (VARIABLE . VALUE) for one
-with a local value, VARIABLE alone for one without."
-  (mapcar (lambda (variable)
-            (if (local-variable-p variable) (cons variable (symbol-value variable)) variable))
-          variables))
-
-(defun romacs-doom--restore-locals (saved)
-  "Give the current buffer back the local values SAVED, as
-`romacs-doom--save-locals' gave them."
-  (dolist (entry saved)
-    (if (consp entry)
-        (set (make-local-variable (car entry)) (cdr entry))
-      (kill-local-variable entry))))
-
-(defun romacs-doom--enter-fullscreen ()
-  "Show the current buffer's game alone, without chrome, on a fullscreen frame."
-  (pop-to-buffer-same-window (current-buffer))
-  (let ((frame (selected-frame)))
-    (setq romacs-doom--fullscreen
-          (list (current-window-configuration frame) frame (frame-parameter frame 'fullscreen)
-                (romacs-doom--save-locals romacs-doom--fullscreen-hides)))
-    (delete-other-windows)
-    (dolist (variable romacs-doom--fullscreen-hides)
-      (set (make-local-variable variable) nil))
-    (when (romacs-doom--graphic-p frame)
-      (set-frame-parameter frame 'fullscreen 'fullboth))
-    (force-mode-line-update)
-    (romacs-doom--fit (current-buffer))))
-
-(defun romacs-doom--leave-fullscreen ()
-  "Give back what `romacs-doom--enter-fullscreen' took."
-  (pcase-let ((buffer (current-buffer))
-              (`(,configuration ,frame ,fullscreen ,locals) romacs-doom--fullscreen))
-    (setq romacs-doom--fullscreen nil)
-    (romacs-doom--restore-locals locals)
-    (force-mode-line-update)
-    (when (frame-live-p frame)
-      (when (romacs-doom--graphic-p frame)
-        (set-frame-parameter frame 'fullscreen fullscreen))
-      (set-window-configuration configuration))
-    (romacs-doom--fit buffer)))
-
 (defun romacs-doom-toggle-fullscreen ()
-  "Show the game alone, edge to edge in its frame, or put things back.
-The game's window becomes the frame's only one, and its header line,
-mode line and pane header go, so the game fills the whole Romacs
-frame.  The frame's `fullscreen' parameter is set to `fullboth' too,
-for a display that makes the frame fill the screen; where the window
-manager owns that (a tiling one), its own fullscreen key does it.
-Toggled again, the windows, header and frame are as they were."
+  "Show the game alone, edge to edge, or put things back.
+As `romacs-surface-view-toggle-fullscreen' does, the surface then fitted
+to its window at once."
   (interactive nil romacs-doom-mode)
-  (if romacs-doom--fullscreen
-      (romacs-doom--leave-fullscreen)
-    (romacs-doom--enter-fullscreen)))
+  (romacs-surface-view-toggle-fullscreen)
+  (romacs-doom--fit (current-buffer)))
 
 (defun romacs-doom-toggle-mouse-capture ()
   "Capture the pointer for mouselook, or give it back.
@@ -736,35 +667,34 @@ captures it too."
 (defun romacs-doom (&optional wad)
   "Play Doom in a buffer, with the IWAD file WAD.
 WAD defaults to `romacs-doom-wad' or the first IWAD found; with a
-prefix argument, ask for it.  The game starts fullscreen when
+prefix argument, ask for it.  A new game starts fullscreen when
 `romacs-doom-start-fullscreen' says so."
   (interactive
    (list (and current-prefix-arg
               (read-file-name "IWAD: " romacs-doom-data-directory nil t))))
   (unless (romacs-doom--surfaces-available-p)
-    (user-error "This Romacs lacks surface pointer capture or the buffer-local \
-key-edge and pointer functions; romacs-doom needs a newer Romacs"))
+    (user-error "This Romacs lacks the surface view, pointer capture or \
+buffer-local input functions romacs-doom needs; use a newer Romacs"))
   (let ((program (or (romacs-doom--find-program) (romacs-doom--missing 'program)))
         (wad (or (and wad (expand-file-name wad))
                  (romacs-doom--find-wad)
                  (romacs-doom--missing 'wad)))
         (buffer (get-buffer-create "*Doom*")))
     (make-directory romacs-doom-data-directory t)
-    (with-current-buffer buffer
-      (unless (romacs-doom--live-p buffer)
+    (pop-to-buffer-same-window buffer)
+    (unless (romacs-doom--live-p buffer)
+      (with-current-buffer buffer
         (romacs-doom-mode)
         (let ((inhibit-read-only t))
           (erase-buffer))
-        (romacs-doom--start buffer program wad)))
-    (pop-to-buffer-same-window buffer)
-    (when (and romacs-doom-start-fullscreen
-               (not (buffer-local-value 'romacs-doom--fullscreen buffer)))
-      (with-current-buffer buffer
-        (romacs-doom--enter-fullscreen)))))
+        (romacs-doom--start buffer program wad)
+        (when romacs-doom-start-fullscreen
+          (romacs-doom-toggle-fullscreen))))))
 
 ;;;###autoload
 (defun romacs-doom-fullscreen (&optional wad)
-  "Play Doom fullscreen, as `romacs-doom' does with the IWAD file WAD."
+  "Play Doom, a new game starting fullscreen, as `romacs-doom' does with
+the IWAD file WAD."
   (interactive
    (list (and current-prefix-arg
               (read-file-name "IWAD: " romacs-doom-data-directory nil t))))

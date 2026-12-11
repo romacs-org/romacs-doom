@@ -39,7 +39,10 @@ romacs --batch -l romacs-lint -f romacs-lint-batch --root ROMACS-TREE \
 `make test-lisp EMACS=romacs` (or a GNU Emacs) runs the Lisp tests. They
 drive the real program through its whole lifecycle, with Romacs's surface
 and pointer functions stubbed out and its input functions called as
-Romacs calls them.
+Romacs calls them. The tests of what `romacs-surface-view-mode` gives
+(the chrome, fullscreen, the game itself) need Romacs's
+`lisp/graphics/romacs-surface.el`, and are skipped without it; in a GNU
+Emacs, `make test-lisp LISP_PATH=DIR` loads it from DIR.
 
 ## Play
 
@@ -49,18 +52,23 @@ Romacs calls them.
 ```
 
 Then run `M-x romacs-doom`. Use `C-u M-x romacs-doom` to choose the WAD.
-`M-x romacs-doom-fullscreen` starts it fullscreen, as does `M-x romacs-doom`
-when `romacs-doom-start-fullscreen` is set.
+`M-x romacs-doom-fullscreen` starts a new game fullscreen, as does
+`M-x romacs-doom` when `romacs-doom-start-fullscreen` is set.
 
 The game fills its window. Its frames are always Doom's own 640×400, and
 Romacs scales them to the window on the GPU: as large as fits, at the 4:3
 shape Doom was drawn for (`romacs-doom-aspect`; 1.6 shows the pixels
 square), centred on black, scaled by nearest neighbour so the pixels stay
 sharp. When several windows show the game, its surface takes the smallest
-width and height among them, so each shows the whole picture. `C-c C-f`
-shows the game alone, with no header, mode line, pane header or other
-windows, and makes the frame fullscreen. `C-c C-f` again, `C-c C-q`, or
-killing the buffer puts the windows, header and frame back as they were.
+width and height among them, so each shows the whole picture.
+
+The Doom buffer's mode derives from Romacs's `romacs-surface-view-mode`,
+which hides the cursor, fringes and scroll bars, and makes a press of the
+left button only select the window, so the click that captures the
+pointer starts no region drag. `C-c C-f` is its fullscreen: the game
+alone, with no header, mode line, pane header or other windows, on a
+fullscreen frame. `C-c C-f` again, `C-c C-q`, or killing the buffer puts
+the windows, header and frame back as they were.
 
 The program comes from `romacs-doom-program`. If that is unset, it is looked
 for on `exec-path`, then beside the Lisp file. The WAD comes from
@@ -88,7 +96,7 @@ saves there.
 | 1–9 | weapons |
 | Enter, Escape, Tab | menu, back, map |
 | F1–F12 | help, save, load, ... |
-| `C-c C-m` | capture the mouse, and give it back |
+| `C-c m` | capture the mouse, and give it back |
 | `C-c C-f` | fullscreen, and back |
 | `C-c C-q` | end the game |
 
@@ -103,7 +111,7 @@ itself does not fire); the header line says `mouse: locked`, or `click to
 aim` when it is free. Captured, sideways motion turns the view, scaled by
 `romacs-doom-mouse-sensitivity` (3.0). Up and down does nothing, as in
 modern Doom, unless `romacs-doom-mouse-novert` is nil: then it walks, as
-vanilla Doom did. `C-c C-m` captures the mouse and gives it back.
+vanilla Doom did. `C-c m` captures the mouse and gives it back.
 
 Every held key and button is let go, and the pointer given back, when the
 game loses the keyboard: when its window shows another buffer or is
@@ -231,6 +239,9 @@ the surface and the stream, and deletes the private socket directory under
 - `(romacs-surface-capture-pointer ID)`: lock and hide the pointer over
   surface ID, its motion relative; the answer comes as a `capture` event.
 - `(romacs-surface-release-pointer)`
+- `romacs-surface-view-mode`, the parent mode, and
+  `romacs-surface-view-toggle-fullscreen`, from
+  `lisp/graphics/romacs-surface.el`.
 
 The surface is shown with the display property
 `(surface :id ID :width W :height H :fit contain :aspect A :filter nearest)`
@@ -243,7 +254,7 @@ Input comes through two buffer-local functions of Romacs's
 - `romacs-key-edge-function`, called `(CODE PRESSED REPEAT MODIFIERS)` for
   each physical key press and release while the buffer's window is
   selected: CODE the W3C code string, or `reset` when every key was let go.
-  `romacs-key-edge-events` is set too.
+  A non-nil value turns key edges on.
 - `romacs-surface-pointer-function`, called `(ID KIND U V DATA MODIFIERS)`:
   KIND `down` or `up` with DATA the button 1–5, `relative` with DATA
   `(DX . DY)` in pixels, down positive, `capture` with DATA `active`,

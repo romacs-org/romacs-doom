@@ -8,7 +8,9 @@
 ;; and pointer functions Romacs provides are stubbed, so the game's whole
 ;; lifecycle is driven against the real program in --test-pattern mode,
 ;; with no WAD.  The input functions are called as Romacs's dispatchers
-;; would call them.
+;; would call them.  Tests of what `romacs-surface-view-mode' gives (the
+;; chrome, fullscreen, the game itself) need Romacs's romacs-surface.el:
+;; in a GNU Emacs, `make test-lisp LISP_PATH=DIR' with it in DIR.
 
 ;;; Code:
 
@@ -16,7 +18,6 @@
 (require 'cl-lib)
 (require 'romacs-doom)
 
-(defvar romacs-key-edge-events)
 ;; Where Romacs does not define them yet, as lisp/vm/keyboard.el will.
 (defvar romacs-key-edge-function nil)
 (defvar romacs-surface-pointer-function nil)
@@ -62,13 +63,12 @@ unless `romacs-doom-mouse-novert' is nil, then up walks forward."
       (should (equal (list key (key-binding (kbd key))) (list key #'ignore))))
     (should (eq (key-binding (kbd "C-c C-q")) #'romacs-doom-quit))
     (should (eq (key-binding (kbd "C-c C-f")) #'romacs-doom-toggle-fullscreen))
-    (should (eq (key-binding (kbd "C-c C-m")) #'romacs-doom-toggle-mouse-capture))
+    (should (eq (key-binding (kbd "C-c m")) #'romacs-doom-toggle-mouse-capture))
     (should (keymapp (key-binding (kbd "C-x"))))
     (should (eq (key-binding (kbd "C-x b")) #'switch-to-buffer))
     (should (eq (key-binding (kbd "M-x")) #'execute-extended-command))
     (should (eq (key-binding (kbd "ESC x")) #'execute-extended-command))
     (should (eq (key-binding (kbd "C-g")) #'keyboard-quit))
-    (should romacs-key-edge-events)
     (should (local-variable-p 'romacs-key-edge-function))
     (should (eq romacs-key-edge-function #'romacs-doom--key-edge))
     (should (local-variable-p 'romacs-surface-pointer-function))
@@ -90,16 +90,29 @@ unless `romacs-doom-mouse-novert' is nil, then up walks forward."
       (should-not (string-match-p ":running" header))
       (should (string-match-p "C-c C-q quit" header))
       (should (string-match-p "C-c C-f fullscreen" header))
-      (should (string-match-p (concat (key-description (kbd "C-c C-m")) " mouse") header))
+      (should (string-match-p "C-c m mouse" header))
       (should (string-match-p "click to aim" header)))
     (setq romacs-doom--captured t)
-    (should (string-match-p "mouse: locked" (romacs-doom--header-line)))
+    (should (string-match-p "mouse: locked" (romacs-doom--header-line)))))
+
+(ert-deftest romacs-doom-inherits-the-surface-view ()
+  "Romacs's surface view hides the chrome, and a press only selects the
+window, so the click that captures the pointer starts no region drag.
+F stays the game's: fire, not the surface view's fullscreen."
+  (skip-unless (fboundp 'romacs-surface-view-mode))
+  (with-temp-buffer
+    (romacs-doom-mode)
+    (should (derived-mode-p 'romacs-surface-view-mode))
     (should-not cursor-type)
     (should truncate-lines)
     (should (eql left-fringe-width 0))
     (should (eql right-fringe-width 0))
     (should-not vertical-scroll-bar)
-    (should (eql scroll-margin 0))))
+    (should (eql scroll-margin 0))
+    (should (eq (key-binding [down-mouse-1]) 'romacs-surface-view-select-window))
+    (should (eq (key-binding [mouse-1]) #'ignore))
+    (should (eq (key-binding [drag-mouse-1]) #'ignore))
+    (should (eq (key-binding "f") #'ignore))))
 
 (ert-deftest romacs-doom-display ()
   "The surface is scaled by Romacs: contained, at Doom's shape, crisp,
@@ -161,13 +174,13 @@ LINE) for each control line.")
   "Run BODY with a game started in *Doom* against stubbed surfaces.
 The real program runs in --test-pattern mode, needing no WAD."
   (declare (indent 0))
-  `(let* ((romacs-doom-tests--log nil)
+  `(let* ((_ (skip-unless (fboundp 'romacs-surface-view-mode)))
+          (romacs-doom-tests--log nil)
           (data (make-temp-file "romacs-doom-data-" t))
           (romacs-doom-program romacs-doom-tests--program)
           (romacs-doom-data-directory data)
           (romacs-doom-wad null-device)
           (romacs-doom-extra-arguments '("--test-pattern"))
-          (romacs-key-edge-events nil)
           (send (symbol-function 'process-send-string)))
      (cl-letf (((symbol-function 'romacs-surface-connect-stream)
                 (lambda (path) (push (list 'connect path) romacs-doom-tests--log) 'stream))
@@ -326,17 +339,17 @@ told nothing: its frames stay 640x400."
               (should-not (seq-filter (lambda (m) (not (equal m '((type . "reset"))))) sent)))))
       (kill-buffer buffer))))
 
-(defvar romacs-pane-header)
-
-(ert-deftest romacs-doom-fullscreen-toggles-chrome ()
-  "Fullscreen shows the game alone without chrome; toggled again, or
-with the buffer killed, everything is as it was.  The frame is a
-graphic one, its `fullscreen' parameter recorded, not set."
+(ert-deftest romacs-doom-fullscreen ()
+  "Fullscreen is the surface view's, the surface fitted to the one window
+at once; toggled again, or with the buffer killed, the windows and the
+frame are as they were.  The frame is a graphic one, its `fullscreen'
+parameter recorded, not set."
+  (skip-unless (fboundp 'romacs-surface-view-mode))
   (let* ((buffer (generate-new-buffer "*Doom fullscreen test*"))
          (frame (selected-frame))
          (parameters (list (cons frame 'maximized)))
          (real-frame-parameter (symbol-function 'frame-parameter)))
-    (cl-letf (((symbol-function 'romacs-doom--graphic-p) #'always)
+    (cl-letf (((symbol-function 'display-graphic-p) #'always)
               ((symbol-function 'frame-parameter)
                (lambda (f parameter)
                  (if (eq parameter 'fullscreen)
@@ -349,26 +362,23 @@ graphic one, its `fullscreen' parameter recorded, not set."
       (unwind-protect
           (save-window-excursion
             (delete-other-windows)
-            (with-current-buffer buffer (romacs-doom-mode))
+            (with-current-buffer buffer
+              (romacs-doom-mode)
+              (setq romacs-doom--surface 17))
             (switch-to-buffer buffer)
-            (split-window)
+            (split-window nil nil t)
             (let ((header header-line-format))
               (should (= (length (window-list)) 2))
               (romacs-doom-toggle-fullscreen)
-              (should romacs-doom--fullscreen)
               (should (= (length (window-list)) 1))
               (should-not header-line-format)
-              (should-not mode-line-format)
-              (should (local-variable-p 'romacs-pane-header))
-              (should-not romacs-pane-header)
               (should (eq (alist-get frame parameters) 'fullboth))
+              (should (equal romacs-doom--size (romacs-doom-tests--body (selected-window))))
               (romacs-doom-toggle-fullscreen)
-              (should-not romacs-doom--fullscreen)
               (should (= (length (window-list)) 2))
               (should (equal header-line-format header))
-              (should-not (local-variable-p 'mode-line-format))
-              (should-not (local-variable-p 'romacs-pane-header))
               (should (eq (alist-get frame parameters) 'maximized))
+              (should (equal romacs-doom--size (romacs-doom-tests--body (selected-window))))
               ;; Killed while fullscreen: the frame and windows come back.
               (romacs-doom-toggle-fullscreen)
               (should (= (length (window-list)) 1))
@@ -379,14 +389,13 @@ graphic one, its `fullscreen' parameter recorded, not set."
           (kill-buffer buffer))))))
 
 (ert-deftest romacs-doom-starts-fullscreen ()
-  "`romacs-doom-fullscreen' starts the game fullscreen; quitting ends it."
+  "A new game starts fullscreen when asked; quitting ends it."
   (skip-unless (file-executable-p romacs-doom-tests--program))
   (save-window-excursion
     (split-window)
     (let ((romacs-doom-start-fullscreen t))
       (romacs-doom-tests--with-game
         (with-current-buffer "*Doom*"
-          (should romacs-doom--fullscreen)
           (should (= (length (window-list)) 1))
           (should-not header-line-format))
         (with-current-buffer "*Doom*"
@@ -460,7 +469,7 @@ left or the buffer killed let every button go and give the pointer back."
         (let ((before (funcall sent)))
           (funcall pointer 99 'relative nil nil '(9.0 . 0.0) nil)
           (should (= (funcall sent) before)))
-        ;; C-c C-m gives the pointer back.
+        ;; C-c m gives the pointer back.
         (setq romacs-doom-tests--log (cl-remove '(release) romacs-doom-tests--log :test #'equal))
         (romacs-doom-toggle-mouse-capture)
         (should (romacs-doom-tests--seen '(release)))
