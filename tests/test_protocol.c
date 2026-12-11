@@ -391,78 +391,113 @@ static void test_input(void)
     CHECK(input_take(&in, batch, 63) == 0);
 }
 
+/* The tic's mouse events, as "BUTTONS:DX:DY" each, space-separated;
+ * "" for none. */
+static const char *tic(struct input *in)
+{
+    static char text[64];
+    struct input_mouse m[INPUT_MOUSE_EVENTS];
+    int n = input_take_mouse(in, m);
+    size_t len = 0;
+    text[0] = '\0';
+    for (int i = 0; i < n; i++)
+        len += (size_t)snprintf(text + len, sizeof text - len, "%s%d:%d:%d", i ? " " : "",
+                                m[i].buttons, m[i].dx, m[i].dy);
+    return text;
+}
+
+#define TIC(in, want) CHECK(strcmp(tic(in), want) == 0)
+
 static void test_input_motion(void)
 {
     struct input in;
-    struct input_mouse m;
     input_init(&in);
-    /* Nothing moved, nothing held: Doom hears nothing. */
-    CHECK(!input_take_mouse(&in, &m));
+    TIC(&in, ""); /* nothing moved, nothing held */
     /* Motion adds up between tics, into one event. */
     input_mouse(&in, 3, 0, 0);
     input_mouse(&in, 4, -2, 0);
-    CHECK(input_take_mouse(&in, &m) && m.dx == 7 && m.dy == -2 && m.buttons == 0);
-    CHECK(!input_take_mouse(&in, &m));
+    TIC(&in, "0:7:-2");
+    TIC(&in, "");
     /* Fractions carry over to the next tic, either way. */
     input_mouse(&in, 0.6, 0, 0);
-    CHECK(!input_take_mouse(&in, &m));
+    TIC(&in, "");
     input_mouse(&in, 0.6, 0, 0);
-    CHECK(input_take_mouse(&in, &m) && m.dx == 1);
+    TIC(&in, "0:1:0");
     input_mouse(&in, -1.5, 0, 0);
-    CHECK(input_take_mouse(&in, &m) && m.dx == -1);
+    TIC(&in, "0:-1:0");
     input_mouse(&in, -0.4, 0, 0); /* 0.2 left, then -0.2: nothing whole */
-    CHECK(!input_take_mouse(&in, &m));
+    TIC(&in, "");
     /* A flick past Doom's 16-bit turn is bounded, the excess dropped. */
     input_mouse(&in, 1e6, -1e6, 0);
-    CHECK(input_take_mouse(&in, &m) && m.dx == INPUT_MAX_MOTION && m.dy == -INPUT_MAX_MOTION);
-    CHECK(!input_take_mouse(&in, &m));
+    TIC(&in, "0:2048:-2048");
+    TIC(&in, "");
     /* Held buttons ride along with motion. */
     input_mouse(&in, 0, 0, 1);
-    CHECK(input_take_mouse(&in, &m) && m.buttons == 1);
+    TIC(&in, "1:0:0");
     input_mouse(&in, 5, 0, 1);
-    CHECK(input_take_mouse(&in, &m) && m.buttons == 1 && m.dx == 5);
+    TIC(&in, "1:5:0");
 }
 
 static void test_input_buttons(void)
 {
     struct input in;
-    struct input_mouse m;
     input_init(&in);
-    /* The mask held, posted when it changes. */
+    /* Pressed: the mask.  Any let go: all up first, which Doom's menu
+     * passes to play, then what is still held. */
+    const char *const want[] = { "1:0:0", "3:0:0", "0:0:0 2:0:0", "0:0:0" };
     const unsigned masks[] = { 1, 3, 2, 0 };
     for (int i = 0; i < 4; i++) {
         input_mouse(&in, 0, 0, masks[i]);
-        CHECK(input_take_mouse(&in, &m) && m.buttons == (int)masks[i] && m.dx == 0);
-        CHECK(!input_take_mouse(&in, &m));
+        TIC(&in, want[i]);
+        TIC(&in, "");
     }
-    /* DOOM-08: a change goes alone, its motion the next tic: Doom's menu
-     * takes a moving mouse event, and play would miss the release. */
+    /* DOOM-08: a change goes without motion, which waits a tic. */
     input_mouse(&in, 0, 0, 1);
-    input_take_mouse(&in, &m);
+    TIC(&in, "1:0:0");
     input_mouse(&in, 200, 0, 0);
-    CHECK(input_take_mouse(&in, &m) && m.buttons == 0 && m.dx == 0 && m.dy == 0);
-    CHECK(input_take_mouse(&in, &m) && m.buttons == 0 && m.dx == 200);
+    TIC(&in, "0:0:0");
+    TIC(&in, "0:200:0");
     /* A click within one tic is down for that tic, up the next. */
     input_mouse(&in, 0, 0, 1);
     input_mouse(&in, 0, 0, 0);
-    CHECK(input_take_mouse(&in, &m) && m.buttons == 1);
-    CHECK(input_take_mouse(&in, &m) && m.buttons == 0);
-    CHECK(!input_take_mouse(&in, &m));
+    TIC(&in, "1:0:0");
+    TIC(&in, "0:0:0");
+    TIC(&in, "");
+    /* DOOM-09: seen down, then let go, pressed, let go within a tic: up. */
+    input_mouse(&in, 0, 0, 1);
+    TIC(&in, "1:0:0");
+    input_mouse(&in, 0, 0, 0);
+    input_mouse(&in, 0, 0, 1);
+    input_mouse(&in, 0, 0, 0);
+    TIC(&in, "0:0:0");
+    TIC(&in, "");
+}
+
+static void test_input_mouse_reset(void)
+{
+    struct input in;
+    struct input_event e;
+    input_init(&in);
     /* Reset lets keys and buttons go and drops motion. */
     input_mouse(&in, 0, 0, 5);
     input_key(&in, "KeyW", true, false);
-    CHECK(input_take_mouse(&in, &m) && m.buttons == 5);
+    TIC(&in, "5:0:0");
     input_mouse(&in, 9.5, 0, 5);
     input_reset(&in);
-    CHECK(input_take_mouse(&in, &m) && m.buttons == 0 && m.dx == 0 && m.dy == 0);
-    CHECK(!input_take_mouse(&in, &m));
-    struct input_event e;
+    TIC(&in, "0:0:0");
+    TIC(&in, "");
     CHECK(input_pop(&in, &e) && e.pressed && input_pop(&in, &e) && !e.pressed);
-    /* ...and tells Doom all are up even when it was told so before:
-     * what Doom was told is not always what play saw. */
+    /* ...telling Doom all are up even when it was told so before: what
+     * Doom was told is not always what play saw. */
     input_reset(&in);
-    CHECK(input_take_mouse(&in, &m) && m.buttons == 0 && m.dx == 0);
-    CHECK(!input_take_mouse(&in, &m));
+    TIC(&in, "0:0:0");
+    /* DOOM-08: a press in the reset's tic comes after its all up. */
+    input_mouse(&in, 0, 0, 2);
+    TIC(&in, "2:0:0");
+    input_reset(&in);
+    input_mouse(&in, 0, 0, 2);
+    TIC(&in, "0:0:0 2:0:0");
+    TIC(&in, "");
 }
 
 static int parse(const char *line, struct control_msg *msg)
@@ -1417,31 +1452,66 @@ static void test_doom_mouse(const char *program, const char *wad)
     level_end(&l, up);
 }
 
-/* DOOM-08: fire held, the menu opened, the button let go while moving
- * sideways, the menu closed.  Doom's menu takes a mouse event that moves
- * it as a menu key, so a release riding with motion never reached play,
- * and fire stayed held, through a later reset too. */
-static void menu_release(struct level *l, const char *after)
+#define RESET "{\"type\":\"reset\"}\n"
+
+/* Fire must have stopped: say which CASE when it has not. */
+static void check_stopped(struct level *l, const char *name)
 {
-    level_send(l, MOUSE(0, 1));
+    level_play(l, 1200); /* the last shot's animation ends */
+    bool still = firing_for(l, 1000);
+    if (still)
+        fprintf(stderr, "  fire stuck: %s\n", name);
+    CHECK(!still);
+    level_send(l, RESET MOUSE(0, 0));
+    level_play(l, 1200);
+}
+
+/* HOLD (fire among it), the menu opened, IN_MENU sent, the menu closed,
+ * AFTER sent: fire must stop.  Doom's open menu takes a mouse event that
+ * moves it or has fire or strafe down as a menu key, so play never sees
+ * it. */
+static void menu_case(struct level *l, const char *name, const char *hold, const char *in_menu,
+                      const char *after)
+{
+    level_send(l, hold);
     CHECK(firing_for(l, 600));
     level_send(l, TAP("Escape"));
     level_play(l, 300);
-    level_send(l, MOUSE(200, 0));
+    level_send(l, in_menu);
     level_play(l, 300);
     level_send(l, TAP("Escape"));
     level_send(l, after);
-    level_play(l, 1200); /* the last shot's animation ends */
-    CHECK(!firing_for(l, 1000));
+    check_stopped(l, name);
 }
 
+/* DOOM-08: fire let go in the menu while moving sideways, then with a
+ * reset after; fire let go while strafe stays held, its event Back to
+ * the menu. */
 static void test_doom_menu_release(const char *program, const char *wad)
 {
     struct level l;
     bool up = level_start(&l, program, wad) == 0;
     if (up) {
-        menu_release(&l, "");
-        menu_release(&l, "{\"type\":\"reset\"}\n");
+        menu_case(&l, "release moving", MOUSE(0, 1), MOUSE(200, 0), "");
+        menu_case(&l, "release moving, reset", MOUSE(0, 1), MOUSE(200, 0), RESET);
+        menu_case(&l, "release, strafe held", MOUSE(0, 3), MOUSE(0, 2), "");
+    }
+    level_end(&l, up);
+}
+
+/* DOOM-09: fire seen down, then let go, pressed and let go again, all
+ * within one tic.  DOOM-08: in the menu, a reset and a press of strafe
+ * within one tic: play must see the reset's all up first. */
+static void test_doom_button_edges(const char *program, const char *wad)
+{
+    struct level l;
+    bool up = level_start(&l, program, wad) == 0;
+    if (up) {
+        level_send(&l, MOUSE(0, 1));
+        CHECK(firing_for(&l, 600));
+        level_send(&l, MOUSE(0, 0) MOUSE(0, 1) MOUSE(0, 0));
+        check_stopped(&l, "let go, pressed, let go in a tic");
+        menu_case(&l, "reset and strafe in a tic", MOUSE(0, 1), RESET MOUSE(0, 2), "");
     }
     level_end(&l, up);
 }
@@ -1484,6 +1554,7 @@ int main(int argc, char **argv)
     test_input();
     test_input_motion();
     test_input_buttons();
+    test_input_mouse_reset();
     test_control_parse();
     test_control_parse_mouse();
     test_control_stream();
@@ -1499,6 +1570,7 @@ int main(int argc, char **argv)
         if (wad) {
             test_doom_mouse(program, wad);
             test_doom_menu_release(program, wad);
+            test_doom_button_edges(program, wad);
         }
         test_doom_menu_quit(program);
         free(program);

@@ -146,9 +146,11 @@ forward. Doom takes one mouse event a tic, its motion assigned rather than
 added, so the program adds motion up between tics and posts one `ev_mouse`
 a tic. Fractions carry to the next tic, so slow aiming is smooth, and a tic's
 turn is bounded to 2048 units (90°), as Doom's 16-bit turn would otherwise
-wrap. A change of buttons goes in an event of its own, without motion,
-which waits a tic: Doom's open menu takes a mouse event that moves it as
-a menu key, and play would never see a release that rode with motion.
+wrap. Doom's open menu takes a mouse event that moves it, or has fire or
+strafe down, as a menu key, and play never sees it; an event with
+nothing down and no motion it passes on. So a change of buttons goes
+without motion, which waits a tic, and when any button goes up, or a
+`reset` came, an all-up event goes first, then the buttons still held.
 A button pressed and released within one tic is still down for that
 tic, so a quick click fires. Doom's `usemouse` is 0 in doomgeneric, but only
 the `-testcontrols` speed box reads it; `G_Responder` takes `ev_mouse`

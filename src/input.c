@@ -95,22 +95,35 @@ static int take_motion(double *motion)
     return (int)fmax(-INPUT_MAX_MOTION, fmin(INPUT_MAX_MOTION, whole));
 }
 
-bool input_take_mouse(struct input *input, struct input_mouse *mouse)
+/* The tic's button events into OUT: all up first when a button went up
+ * or a reset asks it, as Doom's open menu passes that on to play but
+ * takes an event with fire or strafe down as a menu key; then the mask
+ * held, if any.  Their motion waits a tic, as the menu takes a moving
+ * event too.  How many. */
+static int take_buttons(struct input *input, unsigned buttons, struct input_mouse *out)
 {
-    unsigned buttons = input->buttons | input->clicked;
-    if (input->must_post || buttons != input->buttons_posted) {
-        /* Without motion: Doom's menu takes a mouse event that moves it
-         * for a menu key, and play would never see these buttons. */
-        input->clicked = 0;
-        input->must_post = false;
-        input->buttons_posted = buttons;
-        *mouse = (struct input_mouse){ .buttons = (int)buttons };
-        return true;
-    }
-    mouse->dx = take_motion(&input->mouse_dx);
-    mouse->dy = take_motion(&input->mouse_dy);
-    mouse->buttons = (int)buttons;
-    return mouse->dx != 0 || mouse->dy != 0;
+    int n = 0;
+    if (input->must_post || (input->buttons_posted & ~buttons) != 0)
+        out[n++] = (struct input_mouse){ .buttons = 0 };
+    if (buttons != 0)
+        out[n++] = (struct input_mouse){ .buttons = (int)buttons };
+    input->must_post = false;
+    input->buttons_posted = buttons;
+    return n;
+}
+
+int input_take_mouse(struct input *input, struct input_mouse *out)
+{
+    /* A press Doom saw down already, let go and pressed again within the
+     * tic, is no new click. */
+    unsigned buttons = input->buttons | (input->clicked & ~input->buttons_posted);
+    input->clicked = 0;
+    if (input->must_post || buttons != input->buttons_posted)
+        return take_buttons(input, buttons, out);
+    out->dx = take_motion(&input->mouse_dx);
+    out->dy = take_motion(&input->mouse_dy);
+    out->buttons = (int)buttons;
+    return out->dx != 0 || out->dy != 0;
 }
 
 bool input_pop(struct input *input, struct input_event *event)

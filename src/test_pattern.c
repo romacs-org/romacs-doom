@@ -59,10 +59,10 @@ void test_pattern_run(uint32_t width, uint32_t height)
             case KEY_DOWNARROW: dy = d; break;
             }
         }
-        struct input_mouse mouse = { 0 };
-        input_take_mouse(&session.input, &mouse);
-        sx = ((sx + dx * 4 + mouse.dx) % (int)width + (int)width) % (int)width;
-        sy = ((sy + dy * 4 + mouse.dy) % (int)height + (int)height) % (int)height;
+        struct input_mouse mice[INPUT_MOUSE_EVENTS] = { { 0 } };
+        int moved = input_take_mouse(&session.input, mice) == 1;
+        sx = ((sx + dx * 4 + moved * mice[0].dx) % (int)width + (int)width) % (int)width;
+        sy = ((sy + dy * 4 + moved * mice[0].dy) % (int)height + (int)height) % (int)height;
         render(pixels, width, height, (frame - start) / 1000.0, sx, sy);
         session_present(pixels);
         int spent = (int)(session_ticks_ms() - frame);

@@ -37,6 +37,7 @@ struct input_mouse {
  * angle, and a larger turn would wrap the other way; the excess is
  * dropped. */
 #define INPUT_MAX_MOTION 2048
+#define INPUT_MOUSE_EVENTS 2
 
 struct input {
     bool held[KEYMAP_MAX];
@@ -66,9 +67,11 @@ bool input_pop(struct input *input, struct input_event *event);
 /* Up to MAX of the oldest events into OUT, oldest first; the rest stay
  * queued.  Returns how many. */
 int input_take(struct input *input, struct input_event *out, int max);
-/* This tic's mouse event: true with *MOUSE set when there is motion or
- * the buttons changed, false when Doom need not hear of the mouse.  A
- * change of buttons goes alone, its motion left for the next tic. */
-bool input_take_mouse(struct input *input, struct input_mouse *mouse);
+/* This tic's mouse events, at most INPUT_MOUSE_EVENTS, into OUT: none
+ * when Doom need not hear of the mouse, one of motion, or, when the
+ * buttons changed, all up first if any went up (or a reset asks it),
+ * then the mask held.  A change of buttons goes without motion, its
+ * motion left for the next tic.  How many. */
+int input_take_mouse(struct input *input, struct input_mouse *out);
 
 #endif
