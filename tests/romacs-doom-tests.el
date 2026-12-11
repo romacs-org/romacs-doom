@@ -235,43 +235,111 @@ The real program runs in --test-pattern mode, needing no WAD."
       (should-not (eq (lookup-key special-event-map [romacs-key-edge])
                       #'romacs-doom-key-edge)))))
 
+(defun romacs-doom-tests--size-of (window scale)
+  "The game's size for WINDOW at SCALE, as `romacs-doom--size' gives it:
+the surface is WINDOW's text area, its body less a column."
+  (let ((w (- (window-body-width window t) (frame-char-width (window-frame window))))
+        (h (window-body-height window t)))
+    (list (round (* w scale)) (round (* h scale)) w h)))
+
+(defun romacs-doom-tests--expect-size (window scale)
+  "Check the game in *Doom* was last told WINDOW's size at SCALE, and
+shows on a surface of WINDOW's text area."
+  (pcase-let ((`(,dw ,dh ,w ,h) (romacs-doom-tests--size-of window scale)))
+    (with-current-buffer "*Doom*"
+      (should (equal (car (last (romacs-doom-tests--sent "*Doom*")))
+                     (format "{\"type\":\"resize\",\"width\":%d,\"height\":%d}\n" dw dh)))
+      (should (equal romacs-doom--size (list dw dh w h)))
+      (should (equal (get-text-property (point-min) 'display)
+                     `(surface :id 17 :width ,w :height ,h))))))
+
+(defmacro romacs-doom-tests--with-graphic (&rest body)
+  "Run BODY as on a graphic frame of `scale' device pixels a pixel.
+A batch frame's pixels are cells, few of them: a window's body is taken
+as ten pixels a line, or as `height' pixels when that is non-nil."
+  (declare (indent 0))
+  `(let ((scale 16.0) (height nil))
+     (cl-letf* (((symbol-function 'romacs-doom--graphic-p) #'always)
+                ((symbol-function 'romacs-device-scale) (lambda (&rest _) scale))
+                (body-height (symbol-function 'window-body-height))
+                ((symbol-function 'window-body-height)
+                 (lambda (&rest args) (or height (* 10 (apply body-height args))))))
+       ,@body)))
+
+(defun romacs-doom-tests--settle ()
+  "Wait for a scheduled fit to happen."
+  (should (romacs-doom-tests--wait (lambda () (null romacs-doom--fit-timer)))))
+
 (ert-deftest romacs-doom-resize ()
   "On a graphic frame the game is told its window's size in device
 pixels, and the surface takes the window's; again, once sizes settle,
-when that changes.  A batch frame's pixels are cells, few of them:
-SCALE keeps its sizes above the smallest frames."
+when that changes."
   (skip-unless (file-executable-p romacs-doom-tests--program))
-  (let ((height nil))
-    (cl-letf* (((symbol-function 'romacs-doom--graphic-p) #'always)
-               ((symbol-function 'romacs-device-scale) (lambda (&rest _) 16.0))
-               (body-height (symbol-function 'window-body-height))
-               ((symbol-function 'window-body-height)
-                (lambda (&rest args) (or height (apply body-height args)))))
-      (romacs-doom-tests--with-game
-        (with-current-buffer "*Doom*"
-          (let* ((window (get-buffer-window "*Doom*"))
-                 (expect
-                  (lambda ()
-                    (let ((w (window-body-width window t)) (h (window-body-height window t)))
-                      (should (equal (car (last (romacs-doom-tests--sent "*Doom*")))
-                                     (format "{\"type\":\"resize\",\"width\":%d,\"height\":%d}\n"
-                                             (* 16 w) (* 16 h))))
-                      (should (equal romacs-doom--size (list (* 16 w) (* 16 h) w h)))
-                      (should (equal (get-text-property (point-min) 'display)
-                                     `(surface :id 17 :width ,w :height ,h)))))))
-            (should (eq (window-buffer window) (current-buffer)))
-            (funcall expect)
-            ;; Unchanged, nothing is sent.
-            (let ((sent (length (romacs-doom-tests--sent "*Doom*"))))
-              (romacs-doom--fit-all)
-              (should (= (length (romacs-doom-tests--sent "*Doom*")) sent))
-              ;; The window shrinks: the game follows once, after the debounce.
-              (setq height 7)
-              (romacs-doom--schedule-fit)
-              (romacs-doom--schedule-fit)
-              (should (romacs-doom-tests--wait (lambda () (null romacs-doom--fit-timer))))
-              (should (= (length (romacs-doom-tests--sent "*Doom*")) (1+ sent)))
-              (funcall expect))))))))
+  (romacs-doom-tests--with-graphic
+    (romacs-doom-tests--with-game
+      (let ((window (get-buffer-window "*Doom*"))
+            (sent (lambda () (length (romacs-doom-tests--sent "*Doom*")))))
+        (should (eq (window-buffer window) (get-buffer "*Doom*")))
+        (romacs-doom-tests--expect-size window scale)
+        ;; Unchanged, nothing is scheduled or sent.
+        (let ((before (funcall sent)))
+          (romacs-doom--schedule-fit)
+          (should-not romacs-doom--fit-timer)
+          (romacs-doom--fit-all)
+          (should (= (funcall sent) before))
+          ;; The window shrinks: the game follows once, after the debounce.
+          (setq height 70)
+          (romacs-doom--schedule-fit)
+          (romacs-doom--schedule-fit)
+          (romacs-doom-tests--settle)
+          (should (= (funcall sent) (1+ before)))
+          (romacs-doom-tests--expect-size window scale))))))
+
+(ert-deftest romacs-doom-refits-on-selection-and-scale ()
+  "DOOM-FS-02: selecting another, smaller window showing the game fits
+the game to that window.  DOOM-FS-03: so does the frame coming back
+focused at another scale (another monitor).  The game is a stand-in: a
+Doom buffer with a surface, whose messages are recorded."
+  (let ((buffer (generate-new-buffer "*Doom selection test*"))
+        (sent nil))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (with-current-buffer buffer
+            (romacs-doom-mode)
+            (setq romacs-doom--surface 17))
+          (switch-to-buffer buffer)
+          (let ((big (selected-window))
+                (small (split-window nil -8)))
+            (set-window-buffer small buffer)
+            (romacs-doom-tests--with-graphic
+              (cl-letf (((symbol-function 'romacs-doom--live-p) (lambda (b) (eq b buffer)))
+                        ((symbol-function 'romacs-doom--send)
+                         (lambda (_buffer message) (push message sent))))
+                (should (memq #'romacs-doom--schedule-fit
+                              (default-value 'window-selection-change-functions)))
+                (dolist (window (list big small big))
+                  ;; As `window-selection-change-functions' runs it.
+                  (select-window window)
+                  (romacs-doom--schedule-fit)
+                  (romacs-doom-tests--settle)
+                  (pcase-let ((`(,dw ,dh ,w ,h) (romacs-doom-tests--size-of window scale)))
+                    (should (equal (car sent) `((type . "resize") (width . ,dw) (height . ,dh))))
+                    (should (equal (buffer-local-value 'romacs-doom--size buffer)
+                                   (list dw dh w h)))))
+                (should (= (length sent) 3))
+                (should-not (equal (nth 0 sent) (nth 1 sent)))
+                ;; Focused again, on a monitor of half the scale.
+                (should (advice-function-member-p #'romacs-doom--focus-changed
+                                                  after-focus-change-function))
+                (setq scale 8.0)
+                (cl-letf (((symbol-function 'frame-focus-state) #'always))
+                  (romacs-doom--focus-changed))
+                (romacs-doom-tests--settle)
+                (pcase-let ((`(,dw ,dh ,_ ,_) (romacs-doom-tests--size-of big scale)))
+                  (should (equal (car sent) `((type . "resize") (width . ,dw) (height . ,dh)))))
+                (should (= (length sent) 4))))))
+      (kill-buffer buffer))))
 
 (defvar romacs-pane-header)
 

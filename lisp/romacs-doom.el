@@ -289,16 +289,34 @@ when it shows BUFFER, else any that does."
                               :height (nth 3 romacs-doom--size))))
     (goto-char (point-min))))
 
-(defun romacs-doom--fit (buffer)
-  "Size BUFFER's game to the window showing it, if that changed.
-Only on a graphic frame (`romacs-doom--graphic-p')."
+(defun romacs-doom--body-size (window)
+  "WINDOW's text area, (WIDTH HEIGHT) in the frame's pixels, at least 32 each.
+The width leaves a column for the line's end: a line that fills it is
+truncated, and shows only the truncation glyph."
+  (list (max 32 (- (window-body-width window t) (frame-char-width (window-frame window))))
+        (max 32 (window-body-height window t))))
+
+(defun romacs-doom--wanted-size (buffer)
+  "The size BUFFER's game should have now, as `romacs-doom--size' gives
+it, or nil when it has no surface or no window on a graphic frame
+\(`romacs-doom--graphic-p') to take a size from."
   (with-current-buffer buffer
     (when-let* ((romacs-doom--surface)
                 (window (romacs-doom--window buffer))
-                ((romacs-doom--graphic-p (window-frame window)))
-                (size (romacs-doom--fit-size (window-body-width window t)
-                                             (window-body-height window t)
-                                             (romacs-doom--scale window)))
+                ((romacs-doom--graphic-p (window-frame window))))
+      (apply #'romacs-doom--fit-size
+             (append (romacs-doom--body-size window) (list (romacs-doom--scale window)))))))
+
+(defun romacs-doom--stale-p (buffer)
+  "Whether BUFFER's game runs at a size other than the one it should have."
+  (and (romacs-doom--live-p buffer)
+       (let ((size (romacs-doom--wanted-size buffer)))
+         (and size (not (equal size (buffer-local-value 'romacs-doom--size buffer)))))))
+
+(defun romacs-doom--fit (buffer)
+  "Size BUFFER's game to the window showing it, if that changed."
+  (with-current-buffer buffer
+    (when-let* ((size (romacs-doom--wanted-size buffer))
                 ((not (equal size romacs-doom--size))))
       (setq romacs-doom--size size)
       (romacs-doom--send buffer `((type . "resize") (width . ,(nth 0 size))
@@ -316,10 +334,14 @@ Only on a graphic frame (`romacs-doom--graphic-p')."
       (romacs-doom--fit buffer))))
 
 (defun romacs-doom--schedule-fit (&rest _)
-  "Fit the games to their windows `romacs-doom--fit-delay' from now.
-For `window-size-change-functions' and `window-buffer-change-functions':
-a drag or a frame going fullscreen resizes many times."
-  (unless (timerp romacs-doom--fit-timer)
+  "Fit the games to their windows `romacs-doom--fit-delay' from now, when
+one runs at a size other than its window's.
+For the window change functions and `after-focus-change-function': a
+drag or a frame going fullscreen resizes many times, selecting another
+window showing a game may change the size it takes, and a frame moved
+to another monitor may change its scale."
+  (when (and (not (timerp romacs-doom--fit-timer))
+             (seq-some #'romacs-doom--stale-p (buffer-list)))
     (setq romacs-doom--fit-timer
           (run-at-time romacs-doom--fit-delay nil #'romacs-doom--fit-all))))
 
@@ -375,11 +397,14 @@ buffer: the game then hears no more releases, so nothing may stay held."
       (setq romacs-doom--focused target))))
 
 (defun romacs-doom--focus-changed ()
-  "Release the keys held in the focused game when the frame loses focus."
+  "Release the keys held in the focused game when the frame loses focus.
+A frame focused again may be on a monitor of another scale: fit the
+games to it."
   (unless (frame-focus-state)
     (when romacs-doom--focused
       (romacs-doom--send romacs-doom--focused '((type . "reset"))))
-    (setq romacs-doom--focused nil)))
+    (setq romacs-doom--focused nil))
+  (romacs-doom--schedule-fit))
 
 (defun romacs-doom--install-handlers ()
   "Route key edges and the loss of the keyboard to running games."
@@ -390,6 +415,7 @@ buffer: the game then hears no more releases, so nothing may stay held."
   (add-hook 'window-buffer-change-functions #'romacs-doom--track-focus)
   (add-hook 'window-selection-change-functions #'romacs-doom--track-focus)
   (add-hook 'window-buffer-change-functions #'romacs-doom--schedule-fit)
+  (add-hook 'window-selection-change-functions #'romacs-doom--schedule-fit)
   (add-hook 'window-size-change-functions #'romacs-doom--schedule-fit)
   (add-function :after after-focus-change-function #'romacs-doom--focus-changed))
 
@@ -407,6 +433,7 @@ buffer: the game then hears no more releases, so nothing may stay held."
     (remove-hook 'window-buffer-change-functions #'romacs-doom--track-focus)
     (remove-hook 'window-selection-change-functions #'romacs-doom--track-focus)
     (remove-hook 'window-buffer-change-functions #'romacs-doom--schedule-fit)
+    (remove-hook 'window-selection-change-functions #'romacs-doom--schedule-fit)
     (remove-hook 'window-size-change-functions #'romacs-doom--schedule-fit)
     (when (timerp romacs-doom--fit-timer)
       (cancel-timer romacs-doom--fit-timer))
@@ -477,6 +504,7 @@ M-x and C-g work as usual.
   (setq-local auto-hscroll-mode nil)
   (setq-local scroll-margin 0)
   (setq-local display-line-numbers nil)
+  (setq-local make-cursor-line-fully-visible nil)
   (setq-local left-fringe-width 0)
   (setq-local right-fringe-width 0)
   (setq-local vertical-scroll-bar nil)
@@ -656,7 +684,13 @@ with a local value, VARIABLE alone for one without."
       (set-window-configuration configuration))))
 
 (defun romacs-doom-toggle-fullscreen ()
-  "Show the game alone on a fullscreen frame, or put things back as they were."
+  "Show the game alone, edge to edge in its frame, or put things back.
+The game's window becomes the frame's only one, and its header line,
+mode line and pane header go, so the game fills the whole Romacs
+frame.  The frame's `fullscreen' parameter is set to `fullboth' too,
+for a display that makes the frame fill the screen; where the window
+manager owns that (a tiling one), its own fullscreen key does it.
+Toggled again, the windows, header and frame are as they were."
   (interactive nil romacs-doom-mode)
   (if (not romacs-doom--fullscreen)
       (romacs-doom--enter-fullscreen)

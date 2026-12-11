@@ -51,13 +51,19 @@ Then run `M-x romacs-doom`. Use `C-u M-x romacs-doom` to choose the WAD.
 `M-x romacs-doom-fullscreen` starts it fullscreen, as does `M-x romacs-doom`
 when `romacs-doom-start-fullscreen` is set.
 
-The game fills its window. Romacs draws a surface's pixels 1:1 in device
+The game fills its window, less one column at the right: a line as wide as
+the window would be truncated, showing only `$`. Romacs draws a surface's pixels 1:1 in device
 pixels, so the game is told the window's size in device pixels, HiDPI scale
 included, and again whenever that size settles on a new value. It fits its
 640×400 picture inside, as large as fits with its shape kept, centred, with
-black bars where the shapes differ. Pixels are scaled by nearest neighbour, so
+black bars where the shapes differ. It is fitted again when the window's
+size changes, when another window showing the game is selected, and when the
+frame gets the focus back, which it may on a monitor of another scale. Pixels are scaled by nearest neighbour, so
 they stay square and sharp. `C-c C-f` shows the game alone, with no header,
-mode line or other windows, on a fullscreen frame. `C-c C-f` again, `C-c
+mode line, pane header or other windows, filling the Romacs frame edge to
+edge. It also sets the frame's `fullscreen` parameter; where the window
+manager owns fullscreen (a tiling one such as Hyprland), use its key to
+make the frame fill the monitor. `C-c C-f` again, `C-c
 C-q`, or killing the buffer puts the windows, header and frame back as they
 were.
 
@@ -107,7 +113,9 @@ it:
 {"type":"ready","frame_socket":"PATH","width":640,"height":400}
 ```
 
-Nothing else is ever written to stdout. The engine's own output goes to
+Nothing else is ever written to stdout, but it stays open until the program
+exits: GNU Emacs treats a running process's closed stdout as always readable
+and polls it in a busy loop. The engine's own output goes to
 stderr. The program then reads these lines:
 
 ```json

@@ -1024,9 +1024,13 @@ static void test_pattern_end_to_end(const char *program)
     CHECK(last.seq > b.seq + 5);
     CHECK(p.seq_ok);
 
-    /* Stdout carried the ready line and nothing since. */
+    /* Stdout carried the ready line and nothing since, and is still
+     * open: a closed one reads as readable forever, and GNU Emacs spins
+     * on it. */
     char extra[64];
     CHECK(read_out(&c, extra, sizeof extra, 50, 0) == 0);
+    struct pollfd out = { c.out, POLLIN, 0 };
+    CHECK(poll(&out, 1, 50) == 0);
 
     /* Stdin's end ends the program, cleanly. */
     close(c.in);

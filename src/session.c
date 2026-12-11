@@ -105,8 +105,10 @@ void session_start(const char *path, uint32_t width, uint32_t height)
     if (frames_open(&session.frames, path, width, height) < 0)
         exit(1);
     atexit(cleanup);
+    /* One line is all we say, but stdout stays open, silent, until we
+     * exit: GNU Emacs takes the end of a live process's output for
+     * nothing, and polls it without rest until the process exits. */
     announce(out, path, width, height);
-    close(out); /* one line is all we say */
 }
 
 static void on_control(const struct control_msg *msg, void *data)
