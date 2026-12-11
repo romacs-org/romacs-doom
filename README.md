@@ -1,9 +1,12 @@
-# romacs-game-doom
+# romacs-doom
 
-Doom in a Romacs buffer. It is a standalone C program (the
-[doomgeneric](https://github.com/ozkl/doomgeneric) engine) plus one Emacs Lisp
-file, and it has no Rust or Romacs build dependency. Romacs finds it at run
-time as an optional external service, following Romacs's `CONTRACT.md`.
+Doom in a Romacs buffer. It is a standalone C program (`romacs-game-doom`,
+built on [doomgeneric](https://github.com/ozkl/doomgeneric)) plus one Emacs
+Lisp file, with no Rust or Romacs build dependency. Romacs talks to it at
+run time as an optional external graphical extension over `surface-frames`
+v1.
+
+![Doom running in a Romacs buffer beside live Elisp key-remap config](docs/screenshot.png)
 
 ```
 Romacs                                        romacs-game-doom
