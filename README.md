@@ -48,6 +48,18 @@ functions stubbed out.
 ```
 
 Then run `M-x romacs-doom`. Use `C-u M-x romacs-doom` to choose the WAD.
+`M-x romacs-doom-fullscreen` starts it fullscreen, as does `M-x romacs-doom`
+when `romacs-doom-start-fullscreen` is set.
+
+The game fills its window. Romacs draws a surface's pixels 1:1 in device
+pixels, so the game is told the window's size in device pixels, HiDPI scale
+included, and again whenever that size settles on a new value. It fits its
+640×400 picture inside, as large as fits with its shape kept, centred, with
+black bars where the shapes differ. Pixels are scaled by nearest neighbour, so
+they stay square and sharp. `C-c C-f` shows the game alone, with no header,
+mode line or other windows, on a fullscreen frame. `C-c C-f` again, `C-c
+C-q`, or killing the buffer puts the windows, header and frame back as they
+were.
 
 The program comes from `romacs-doom-program`. If that is unset, it is looked
 for on `exec-path`, then beside the Lisp file. The WAD comes from
@@ -71,10 +83,14 @@ saves there.
 | 1–9 | weapons |
 | Enter, Escape, Tab | menu, back, map |
 | F1–F12 | help, save, load, ... |
+| `C-c C-f` | fullscreen, and back |
 | `C-c C-q` | end the game |
 
-Every letter also types itself, so the cheats work. `C-x`, `M-x` and `C-g`
-keep their usual meaning. Every held key is released when the game loses
+Every letter also types itself, so the cheats work. A key the game uses does
+nothing as an Emacs key, on its own or with Control, Meta or Shift held, so
+firing, strafing and running never kill text, start a search, set the mark or
+take a prefix argument. Only `C-x`, `M-x`, `C-g` and the `C-c` keys keep their
+usual meaning. Every held key is released when the game loses
 the keyboard: when its window shows another buffer or is deselected, or when
 the frame loses focus. Key edges that arrive while no game is shown go to
 whatever handled `romacs-key-edge` before Doom did. That handler is bound
@@ -97,8 +113,15 @@ stderr. The program then reads these lines:
 ```json
 {"type":"key","code":"KeyW","pressed":true,"repeat":false}
 {"type":"reset"}
+{"type":"resize","width":1920,"height":1080}
 {"type":"quit"}
 ```
+
+`resize` gives the size to paint, in device pixels. Each edge is kept between
+64 and 8192, and past 8 Mi pixels (two frames must fit romacs-record's 64 MiB
+region, which 3840×2160 does) both edges shrink by one factor.
+`romacs-doom.el` applies the same bounds, so its surface is always the size
+of the frames.
 
 `code` is a W3C `KeyboardEvent.code`. A repeat of a held key sends another
 key-down. A repeat of a key that isn't held, for example after a `reset`, is
@@ -123,20 +146,28 @@ only if the file there is still the socket it bound.
   `(5, 1, 1, "surface-frames")`. A peer that has a different framing hash or
   lacks surface-frames v1 is refused.
 - **`REGION_MAP` (5/1).** `region_id u64, size u64`. It carries one memfd as
-  `SCM_RIGHTS` on its first byte. The region is two 640×400×4 slots (2 048 000
-  bytes), sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`, because
-  romacs-record's region reader refuses a region that could be resized.
+  `SCM_RIGHTS` on its first byte. The region is two W×H×4 slots, 640×400 until
+  a `resize`, sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`, because
+  romacs-record's region reader refuses a region that could be resized. A
+  `resize` maps a new region under the next id (2, 3, ...), then unmaps the
+  old one. Before Romacs connects, the new region simply becomes the first.
 - **`SHM_PAINT` (5/3).** `producer u64 (1), seq u64 (1, 2, ...), region_id u64,
   offset u64, width u32, height u32, stride u32, format u32`, 48 bytes.
   `format` is 2, `BGRA8_SRGB`. doomgeneric's `0x00RRGGBB` words with alpha
   set are already B, G, R, A in memory.
 - **`ACK` (5/5).** Sent by Romacs: `producer u64, seq u64`.
-- **`REGION_UNMAP` (5/2).** `region_id u64`. Sent on a clean exit.
+- **`REGION_UNMAP` (5/2).** `region_id u64`. Sent after a resize's new map,
+  and on a clean exit.
 
 At most one paint is in flight at a time. A new frame goes into the slot
 Romacs is not reading. Frames that arrive before the ACK replace that staged
 frame, which is painted as soon as the ACK arrives. The game loop never waits
-for Romacs.
+for Romacs. A frame equal to the last one is not painted again. Doom draws
+about twice per tic, so this halves the paints while playing, and a paused
+game or a menu sends almost none. The margins of a fresh region are made
+black once. Each frame then writes only the picture: one scaled row per
+distinct source row, with repeated rows copied. A 3840×2160 frame takes
+about 2 ms.
 
 ### Lifetime
 
@@ -161,13 +192,14 @@ the surface and the stream, and deletes the private socket directory under
 |---|---|
 | `src/wire.[ch]` | romacs-record header and hello, surface-frames payloads (pure) |
 | `src/channel.[ch]` | `sendmsg`/`recvmsg` with `SCM_RIGHTS`, bounded record decoder |
-| `src/frames.[ch]` | the producer: socket, sealed region, paint/ACK flow |
+| `src/frames.[ch]` | the producer: socket, sealed regions, resize, paint/ACK flow |
+| `src/scale.[ch]` | the picture fitted into the output: lookup tables, blit (pure) |
 | `src/keymap.[ch]`, `src/input.[ch]` | key codes to Doom keys, held-key tracking |
 | `src/control.[ch]` | the NDJSON parser and line reader (pure) |
 | `src/session.[ch]` | poll loop, signals, the ready line, clean exit |
 | `src/doom_backend.c` | doomgeneric's `DG_*` hooks and `I_GetEvent` |
 | `src/test_pattern.c` | `--test-pattern`: an animated frame source that needs no WAD |
-| `lisp/romacs-doom.el` | the mode, the command, key routing and lifecycle |
+| `lisp/romacs-doom.el` | the mode, the commands, key routing, sizing, fullscreen, lifecycle |
 | `vendor/doomgeneric/` | the engine (see `VENDORED.md`) |
 
 ### Romacs functions used
@@ -180,6 +212,8 @@ the surface and the stream, and deletes the private socket directory under
   there is no display.
 - `(romacs-surface-detach-stream STREAM)`
 - `(romacs-surface-destroy ID)`
+- `(romacs-device-scale FRAME)`, device pixels per frame pixel. Without it the
+  scale is taken as 1.
 
 These are defined in Romacs's `crates/romacs-vm/src/prims/surface.rs`.
 

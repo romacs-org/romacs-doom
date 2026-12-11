@@ -4,7 +4,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -24,23 +26,79 @@ static int send_record(struct frames *frames, uint16_t class_id, uint16_t kind,
     return 0;
 }
 
-static int make_region(struct frames *frames)
+/* A sealed region of SIZE bytes as ID, mapped here.  0, or -1 with
+ * nothing held. */
+static int region_make(struct region *region, uint64_t id, size_t size)
 {
-    size_t size = frames->slot_size * FRAMES_SLOTS;
-    frames->memfd = memfd_create("romacs-doom-fb", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-    if (frames->memfd < 0)
+    *region = (struct region){ .id = id, .fd = -1, .map = NULL, .size = size };
+    region->fd = memfd_create("romacs-doom-fb", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (region->fd < 0)
         return -1;
-    if (ftruncate(frames->memfd, (off_t)size) < 0)
-        return -1;
+    void *map = MAP_FAILED;
     /* romacs-record's reader refuses a region that could be resized under
      * its mapping. */
-    if (fcntl(frames->memfd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0)
+    if (ftruncate(region->fd, (off_t)size) == 0
+        && fcntl(region->fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0)
+        map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, region->fd, 0);
+    if (map == MAP_FAILED) {
+        int saved = errno;
+        close(region->fd);
+        region->fd = -1;
+        errno = saved;
         return -1;
-    void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, frames->memfd, 0);
-    if (map == MAP_FAILED)
-        return -1;
-    frames->region = map;
+    }
+    region->map = map;
     return 0;
+}
+
+static void region_free(struct region *region)
+{
+    if (region->map)
+        munmap(region->map, region->size);
+    if (region->fd >= 0)
+        close(region->fd);
+    region->map = NULL;
+    region->fd = -1;
+}
+
+static uint32_t *slot_pixels(const struct frames *frames, int slot)
+{
+    return (uint32_t *)(frames->region.map + (size_t)slot * frames->slot_size);
+}
+
+/* A region for WIDTH x HEIGHT output, as ID, with its fit of the source
+ * and both slots black.  0, or -1 with nothing held. */
+static int output_make(const struct frames *frames, uint32_t width, uint32_t height, uint64_t id,
+                       struct region *region, struct scale *scale)
+{
+    size_t slot_size = (size_t)width * height * 4;
+    if (scale_init(scale, frames->src_w, frames->src_h, width, height) < 0) {
+        errno = ENOMEM;
+        return -1;
+    }
+    if (region_make(region, id, slot_size * FRAMES_SLOTS) < 0) {
+        scale_free(scale);
+        return -1;
+    }
+    for (int slot = 0; slot < FRAMES_SLOTS; slot++)
+        scale_clear(scale, (uint32_t *)(region->map + (size_t)slot * slot_size));
+    return 0;
+}
+
+void frames_clamp_size(uint32_t *width, uint32_t *height)
+{
+    uint32_t w = *width, h = *height;
+    w = w < FRAMES_MIN_EDGE ? FRAMES_MIN_EDGE : w > FRAMES_MAX_EDGE ? FRAMES_MAX_EDGE : w;
+    h = h < FRAMES_MIN_EDGE ? FRAMES_MIN_EDGE : h > FRAMES_MAX_EDGE ? FRAMES_MAX_EDGE : h;
+    if ((uint64_t)w * h > FRAMES_MAX_PIXELS) {
+        double f = sqrt((double)FRAMES_MAX_PIXELS / ((double)w * h));
+        w = (uint32_t)floor(w * f);
+        h = (uint32_t)floor(h * f);
+        while ((uint64_t)w * h > FRAMES_MAX_PIXELS)
+            w--;
+    }
+    *width = w;
+    *height = h;
 }
 
 static int bind_private(int fd, const struct sockaddr_un *addr)
@@ -81,12 +139,16 @@ static int make_listener(struct frames *frames, const char *path)
 int frames_open(struct frames *frames, const char *path, uint32_t width, uint32_t height)
 {
     memset(frames, 0, sizeof *frames);
-    frames->listen_fd = frames->conn_fd = frames->memfd = -1;
-    frames->width = width;
-    frames->height = height;
+    frames->listen_fd = frames->conn_fd = -1;
+    frames->region.fd = -1;
+    frames->src_w = frames->width = width;
+    frames->src_h = frames->height = height;
     frames->slot_size = (size_t)width * height * 4;
     decoder_init(&frames->decoder);
-    if (make_region(frames) < 0) {
+    frames->last = malloc(frames->slot_size);
+    if (!frames->last)
+        errno = ENOMEM;
+    if (!frames->last || output_make(frames, width, height, 1, &frames->region, &frames->scale) < 0) {
         fprintf(stderr, "romacs-game-doom: frame region: %s\n", strerror(errno));
         frames_close(frames);
         return -1;
@@ -129,7 +191,7 @@ static void paint(struct frames *frames, int slot)
     struct shm_paint paint = {
         .producer = FRAMES_PRODUCER,
         .seq = frames->paint_seq + 1,
-        .region_id = FRAMES_REGION,
+        .region_id = frames->region.id,
         .offset = (uint64_t)slot * frames->slot_size,
         .width = frames->width,
         .height = frames->height,
@@ -151,6 +213,20 @@ static void flush(struct frames *frames)
         frames->staged = false;
         paint(frames, frames->free_slot);
     }
+}
+
+static int send_map(struct frames *frames, const struct region *region)
+{
+    uint8_t map[REGION_MAP_LEN];
+    wire_region_map_encode(&(struct region_map){ region->id, region->size }, map);
+    return send_record(frames, CLASS_SURFACE_FRAMES, KIND_REGION_MAP, map, sizeof map, region->fd);
+}
+
+static int send_unmap(struct frames *frames, uint64_t id)
+{
+    uint8_t unmap[REGION_UNMAP_LEN];
+    wire_region_unmap_encode(id, unmap);
+    return send_record(frames, CLASS_SURFACE_FRAMES, KIND_REGION_UNMAP, unmap, sizeof unmap, -1);
 }
 
 static int on_accept(struct frames *frames)
@@ -180,11 +256,7 @@ static int on_record(struct frames *frames, const struct wire_header *header, co
         if (header->class_id != CLASS_HELLO || header->kind != KIND_HELLO) {
             why = "first record is not a hello";
         } else if (wire_hello_check(payload, header->len, &why) == 0) {
-            uint8_t map[REGION_MAP_LEN];
-            struct region_map region = { FRAMES_REGION, frames->slot_size * FRAMES_SLOTS };
-            wire_region_map_encode(&region, map);
-            if (send_record(frames, CLASS_SURFACE_FRAMES, KIND_REGION_MAP, map, sizeof map,
-                            frames->memfd) < 0)
+            if (send_map(frames, &frames->region) < 0)
                 return -1;
             frames->state = FRAMES_READY;
             flush(frames);
@@ -244,36 +316,81 @@ int frames_on_readable(struct frames *frames)
     return frames->state == FRAMES_CLOSED ? -1 : 0;
 }
 
+/* Fit the last frame presented into the free slot, to be painted. */
+static void stage(struct frames *frames)
+{
+    scale_blit(&frames->scale, frames->last, slot_pixels(frames, frames->free_slot));
+    frames->staged = true;
+}
+
+int frames_resize(struct frames *frames, uint32_t width, uint32_t height)
+{
+    frames_clamp_size(&width, &height);
+    if (frames->state == FRAMES_CLOSED)
+        return -1;
+    if (width == frames->width && height == frames->height)
+        return 0;
+    struct region region;
+    struct scale scale;
+    if (output_make(frames, width, height, frames->region.id + 1, &region, &scale) < 0) {
+        fprintf(stderr, "romacs-game-doom: no region for %ux%u: %s\n", width, height,
+                strerror(errno));
+        return -1;
+    }
+    /* A paint in flight reads the old region: the peer takes the records
+     * in order, so it is done with it by the unmap, and its ACK still
+     * frees the next paint.  Before the peer has a region, the new one
+     * is simply the one it will be given. */
+    if (frames->state == FRAMES_READY) {
+        uint64_t old = frames->region.id;
+        if (send_map(frames, &region) < 0 || send_unmap(frames, old) < 0) {
+            region_free(&region);
+            scale_free(&scale);
+            return -1;
+        }
+    }
+    region_free(&frames->region);
+    scale_free(&frames->scale);
+    frames->region = region;
+    frames->scale = scale;
+    frames->width = width;
+    frames->height = height;
+    frames->slot_size = (size_t)width * height * 4;
+    frames->free_slot = 0;
+    frames->staged = false;
+    if (frames->have_last)
+        stage(frames);
+    flush(frames);
+    return 0;
+}
+
 void frames_present(struct frames *frames, const uint32_t *pixels)
 {
-    if (!frames->region || frames->state == FRAMES_CLOSED)
+    if (!frames->region.map || frames->state == FRAMES_CLOSED)
         return;
-    uint32_t *slot = (uint32_t *)(frames->region + (size_t)frames->free_slot * frames->slot_size);
-    size_t count = (size_t)frames->width * frames->height;
-    /* 0x00RRGGBB in little-endian memory is B, G, R, 0: opaque BGRA8. */
-    for (size_t i = 0; i < count; i++)
-        slot[i] = pixels[i] | 0xff000000u;
-    frames->staged = true;
+    size_t bytes = (size_t)frames->src_w * frames->src_h * 4;
+    if (frames->have_last && memcmp(frames->last, pixels, bytes) == 0)
+        return;
+    memcpy(frames->last, pixels, bytes);
+    frames->have_last = true;
+    stage(frames);
     flush(frames);
 }
 
 void frames_close(struct frames *frames)
 {
-    if (frames->state == FRAMES_READY) {
-        uint8_t unmap[REGION_UNMAP_LEN];
-        wire_region_unmap_encode(FRAMES_REGION, unmap);
-        send_record(frames, CLASS_SURFACE_FRAMES, KIND_REGION_UNMAP, unmap, sizeof unmap, -1);
-    }
+    if (frames->state == FRAMES_READY)
+        send_unmap(frames, frames->region.id);
     frames->state = FRAMES_CLOSED;
     if (frames->conn_fd >= 0)
         close(frames->conn_fd);
     if (frames->listen_fd >= 0)
         close(frames->listen_fd);
     unlink_path(frames);
-    if (frames->region)
-        munmap(frames->region, frames->slot_size * FRAMES_SLOTS);
-    if (frames->memfd >= 0)
-        close(frames->memfd);
-    frames->conn_fd = frames->listen_fd = frames->memfd = -1;
-    frames->region = NULL;
+    region_free(&frames->region);
+    scale_free(&frames->scale);
+    free(frames->last);
+    frames->last = NULL;
+    frames->have_last = false;
+    frames->conn_fd = frames->listen_fd = -1;
 }

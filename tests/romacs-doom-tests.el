@@ -34,17 +34,60 @@
                  "{\"type\":\"key\",\"code\":\"KeyA\",\"pressed\":true,\"repeat\":false}")))
 
 (ert-deftest romacs-doom-keymap ()
+  "Play's chords do nothing; the editor's own keys still work."
   (with-temp-buffer
     (romacs-doom-mode)
-    (should (eq (key-binding (kbd "w")) #'ignore))
-    (should (eq (key-binding (kbd "SPC")) #'ignore))
-    (should (eq (key-binding [up]) #'ignore))
-    (should (eq (key-binding (kbd "RET")) #'ignore))
+    ;; Ctrl fires, Alt strafes, Shift runs: chorded with any game key,
+    ;; nothing may kill, search, set the mark, take a prefix or beep.
+    (dolist (key '("w" "W" "SPC" "RET" "TAB" "DEL" "<up>" "<escape>" "<f1>" "<kp-enter>"
+                   "C-w" "C-s" "C-a" "C-d" "C-e" "C-f" "C-SPC" "C-@" "C-<up>" "C-<left>"
+                   "C-<return>" "C-3" "C-u" "C-h" "C-S-w" "C-S-<up>"
+                   "M-w" "M-d" "M-a" "M-s" "M-<up>" "M-3" "M-W" "M-:"
+                   "S-<up>" "S-SPC" "C-M-w" "C-M-s" "C-M-<left>"))
+      (should (equal (list key (key-binding (kbd key))) (list key #'ignore))))
     (should (eq (key-binding (kbd "C-c C-q")) #'romacs-doom-quit))
+    (should (eq (key-binding (kbd "C-c C-f")) #'romacs-doom-toggle-fullscreen))
     (should (keymapp (key-binding (kbd "C-x"))))
+    (should (eq (key-binding (kbd "C-x b")) #'switch-to-buffer))
     (should (eq (key-binding (kbd "M-x")) #'execute-extended-command))
+    (should (eq (key-binding (kbd "ESC x")) #'execute-extended-command))
+    (should (eq (key-binding (kbd "C-g")) #'keyboard-quit))
     (should romacs-key-edge-events)
     (should (eq (lookup-key special-event-map [romacs-key-edge]) #'romacs-doom-key-edge))))
+
+(ert-deftest romacs-doom-chrome ()
+  "The header line says the status once, with its keys; nothing else shows."
+  (with-temp-buffer
+    (romacs-doom-mode)
+    (setq romacs-doom--status "running")
+    (should-not mode-line-process)
+    (should (equal header-line-format '(:eval (romacs-doom--header-line))))
+    (let ((header (romacs-doom--header-line)))
+      (should (string-match-p "running" header))
+      (should-not (string-match-p ":running" header))
+      (should (string-match-p "C-c C-q quit" header))
+      (should (string-match-p "C-c C-f fullscreen" header)))
+    (should-not cursor-type)
+    (should truncate-lines)
+    (should (eql left-fringe-width 0))
+    (should (eql right-fringe-width 0))
+    (should-not vertical-scroll-bar)
+    (should (eql scroll-margin 0))))
+
+(ert-deftest romacs-doom-sizes ()
+  "The size the game is told, as frames.c bounds it."
+  (should (equal (romacs-doom--clamp-size 1920 1080) '(1920 1080)))
+  (should (equal (romacs-doom--clamp-size 3840 2160) '(3840 2160)))
+  (should (equal (romacs-doom--clamp-size 10 0) '(64 64)))
+  (should (equal (romacs-doom--clamp-size 100000 100) '(8192 100)))
+  ;; The same numbers as test_protocol.c's test_clamp.
+  (should (equal (romacs-doom--clamp-size 5120 2880) '(3861 2172)))
+  (should (equal (romacs-doom--clamp-size 4294967295 4294967295) '(2896 2896)))
+  ;; HiDPI: the frames in device pixels, the surface in the frame's.
+  (should (equal (romacs-doom--fit-size 960 540 2.0) '(1920 1080 960 540)))
+  (should (equal (romacs-doom--fit-size 801 500 1.25) '(1001 625 801 500)))
+  ;; Too many pixels: the surface is the smaller frames' size.
+  (should (equal (romacs-doom--fit-size 2560 1440 2.0) '(3861 2172 1930 1086))))
 
 (ert-deftest romacs-doom-finds-a-wad ()
   (let* ((dir (make-temp-file "romacs-doom-wads-" t))
@@ -191,6 +234,111 @@ The real program runs in --test-pattern mode, needing no WAD."
       (romacs-doom-tests--check-freed process socket-dir)
       (should-not (eq (lookup-key special-event-map [romacs-key-edge])
                       #'romacs-doom-key-edge)))))
+
+(ert-deftest romacs-doom-resize ()
+  "On a graphic frame the game is told its window's size in device
+pixels, and the surface takes the window's; again, once sizes settle,
+when that changes.  A batch frame's pixels are cells, few of them:
+SCALE keeps its sizes above the smallest frames."
+  (skip-unless (file-executable-p romacs-doom-tests--program))
+  (let ((height nil))
+    (cl-letf* (((symbol-function 'romacs-doom--graphic-p) #'always)
+               ((symbol-function 'romacs-device-scale) (lambda (&rest _) 16.0))
+               (body-height (symbol-function 'window-body-height))
+               ((symbol-function 'window-body-height)
+                (lambda (&rest args) (or height (apply body-height args)))))
+      (romacs-doom-tests--with-game
+        (with-current-buffer "*Doom*"
+          (let* ((window (get-buffer-window "*Doom*"))
+                 (expect
+                  (lambda ()
+                    (let ((w (window-body-width window t)) (h (window-body-height window t)))
+                      (should (equal (car (last (romacs-doom-tests--sent "*Doom*")))
+                                     (format "{\"type\":\"resize\",\"width\":%d,\"height\":%d}\n"
+                                             (* 16 w) (* 16 h))))
+                      (should (equal romacs-doom--size (list (* 16 w) (* 16 h) w h)))
+                      (should (equal (get-text-property (point-min) 'display)
+                                     `(surface :id 17 :width ,w :height ,h)))))))
+            (should (eq (window-buffer window) (current-buffer)))
+            (funcall expect)
+            ;; Unchanged, nothing is sent.
+            (let ((sent (length (romacs-doom-tests--sent "*Doom*"))))
+              (romacs-doom--fit-all)
+              (should (= (length (romacs-doom-tests--sent "*Doom*")) sent))
+              ;; The window shrinks: the game follows once, after the debounce.
+              (setq height 7)
+              (romacs-doom--schedule-fit)
+              (romacs-doom--schedule-fit)
+              (should (romacs-doom-tests--wait (lambda () (null romacs-doom--fit-timer))))
+              (should (= (length (romacs-doom-tests--sent "*Doom*")) (1+ sent)))
+              (funcall expect))))))))
+
+(defvar romacs-pane-header)
+
+(ert-deftest romacs-doom-fullscreen-toggles-chrome ()
+  "Fullscreen shows the game alone without chrome; toggled again, or
+with the buffer killed, everything is as it was.  The frame is a
+graphic one, its `fullscreen' parameter recorded, not set."
+  (let* ((buffer (generate-new-buffer "*Doom fullscreen test*"))
+         (frame (selected-frame))
+         (parameters (list (cons frame 'maximized)))
+         (real-frame-parameter (symbol-function 'frame-parameter)))
+    (cl-letf (((symbol-function 'romacs-doom--graphic-p) #'always)
+              ((symbol-function 'frame-parameter)
+               (lambda (f parameter)
+                 (if (eq parameter 'fullscreen)
+                     (alist-get f parameters)
+                   (funcall real-frame-parameter f parameter))))
+              ((symbol-function 'set-frame-parameter)
+               (lambda (f parameter value)
+                 (should (eq parameter 'fullscreen))
+                 (setf (alist-get f parameters) value))))
+      (unwind-protect
+          (save-window-excursion
+            (delete-other-windows)
+            (with-current-buffer buffer (romacs-doom-mode))
+            (switch-to-buffer buffer)
+            (split-window)
+            (let ((header header-line-format))
+              (should (= (length (window-list)) 2))
+              (romacs-doom-toggle-fullscreen)
+              (should romacs-doom--fullscreen)
+              (should (= (length (window-list)) 1))
+              (should-not header-line-format)
+              (should-not mode-line-format)
+              (should (local-variable-p 'romacs-pane-header))
+              (should-not romacs-pane-header)
+              (should (eq (alist-get frame parameters) 'fullboth))
+              (romacs-doom-toggle-fullscreen)
+              (should-not romacs-doom--fullscreen)
+              (should (= (length (window-list)) 2))
+              (should (equal header-line-format header))
+              (should-not (local-variable-p 'mode-line-format))
+              (should-not (local-variable-p 'romacs-pane-header))
+              (should (eq (alist-get frame parameters) 'maximized))
+              ;; Killed while fullscreen: the frame and windows come back.
+              (romacs-doom-toggle-fullscreen)
+              (should (= (length (window-list)) 1))
+              (kill-buffer buffer)
+              (should (eq (alist-get frame parameters) 'maximized))
+              (should (= (length (window-list)) 2))))
+        (when (buffer-live-p buffer)
+          (kill-buffer buffer))))))
+
+(ert-deftest romacs-doom-starts-fullscreen ()
+  "`romacs-doom-fullscreen' starts the game fullscreen; quitting ends it."
+  (skip-unless (file-executable-p romacs-doom-tests--program))
+  (save-window-excursion
+    (split-window)
+    (let ((romacs-doom-start-fullscreen t))
+      (romacs-doom-tests--with-game
+        (with-current-buffer "*Doom*"
+          (should romacs-doom--fullscreen)
+          (should (= (length (window-list)) 1))
+          (should-not header-line-format))
+        (with-current-buffer "*Doom*"
+          (romacs-doom-quit))
+        (should (= (length (window-list)) 2))))))
 
 (defvar romacs-doom-tests--delegated nil
   "Events `romacs-doom-tests--other-handler' received.")

@@ -72,17 +72,28 @@ static bool scan_string(struct scan *s, char *out, size_t cap)
     return true;
 }
 
-static bool scan_number(struct scan *s)
+/* A number; *UINT set when it is a whole number that fits 32 bits. */
+static bool scan_number(struct scan *s, bool *is_uint, uint32_t *uint)
 {
     const char *start = s->at;
-    while (s->at < s->end && strchr("+-0123456789.eE", *s->at))
-        s->at++;
+    uint64_t v = 0;
+    *is_uint = true;
+    while (s->at < s->end && strchr("+-0123456789.eE", *s->at)) {
+        char c = *s->at++;
+        if (c < '0' || c > '9' || v > UINT32_MAX)
+            *is_uint = false;
+        else
+            v = v * 10 + (uint64_t)(c - '0');
+    }
+    *is_uint = *is_uint && s->at > start && v <= UINT32_MAX;
+    *uint = (uint32_t)v;
     return s->at > start;
 }
 
-enum value_kind { VALUE_STRING, VALUE_TRUE, VALUE_FALSE, VALUE_OTHER };
+enum value_kind { VALUE_STRING, VALUE_TRUE, VALUE_FALSE, VALUE_UINT, VALUE_OTHER };
 
-static bool scan_value(struct scan *s, enum value_kind *kind, char *out, size_t cap)
+static bool scan_value(struct scan *s, enum value_kind *kind, char *out, size_t cap,
+                       uint32_t *uint)
 {
     skip_space(s);
     if (s->at < s->end && *s->at == '"') {
@@ -98,14 +109,21 @@ static bool scan_value(struct scan *s, enum value_kind *kind, char *out, size_t 
         return true;
     }
     *kind = VALUE_OTHER;
-    return take_word(s, "null") || scan_number(s);
+    if (take_word(s, "null"))
+        return true;
+    bool is_uint;
+    if (!scan_number(s, &is_uint, uint))
+        return false;
+    if (is_uint)
+        *kind = VALUE_UINT;
+    return true;
 }
 
 int control_parse(const char *line, size_t len, struct control_msg *msg)
 {
     struct scan s = { line, line + len };
     char type[16] = "";
-    bool has_code = false, has_pressed = false;
+    bool has_code = false, has_pressed = false, has_width = false, has_height = false;
     memset(msg, 0, sizeof *msg);
     if (!take(&s, '{'))
         return -1;
@@ -113,8 +131,9 @@ int control_parse(const char *line, size_t len, struct control_msg *msg)
         do {
             char key[32], value[CONTROL_MAX_CODE];
             enum value_kind kind;
+            uint32_t number = 0;
             if (!scan_string(&s, key, sizeof key) || !take(&s, ':')
-                || !scan_value(&s, &kind, value, sizeof value))
+                || !scan_value(&s, &kind, value, sizeof value, &number))
                 return -1;
             if (strcmp(key, "type") == 0) {
                 if (kind != VALUE_STRING || strlen(value) >= sizeof type)
@@ -134,6 +153,16 @@ int control_parse(const char *line, size_t len, struct control_msg *msg)
                 } else {
                     msg->repeat = kind == VALUE_TRUE;
                 }
+            } else if (strcmp(key, "width") == 0 || strcmp(key, "height") == 0) {
+                if (kind != VALUE_UINT)
+                    return -1;
+                if (key[0] == 'w') {
+                    msg->width = number;
+                    has_width = true;
+                } else {
+                    msg->height = number;
+                    has_height = true;
+                }
             }
         } while (take(&s, ','));
         if (!take(&s, '}'))
@@ -146,6 +175,8 @@ int control_parse(const char *line, size_t len, struct control_msg *msg)
         msg->type = CONTROL_KEY;
     else if (strcmp(type, "reset") == 0)
         msg->type = CONTROL_RESET;
+    else if (strcmp(type, "resize") == 0 && has_width && has_height)
+        msg->type = CONTROL_RESIZE;
     else if (strcmp(type, "quit") == 0)
         msg->type = CONTROL_QUIT;
     else

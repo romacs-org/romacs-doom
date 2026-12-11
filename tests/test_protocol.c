@@ -25,8 +25,10 @@
 #include "channel.h"
 #include "control.h"
 #include "doomkeys.h"
+#include "frames.h"
 #include "input.h"
 #include "keymap.h"
+#include "scale.h"
 #include "wire.h"
 
 static int failures, checks;
@@ -423,6 +425,19 @@ static void test_control_parse(void)
     CHECK(parse("{\"type\":\"reset\",\"nested\":{}}", &m) < 0);
     CHECK(parse("{\"type\":\"key\",\"code\":\"ThisCodeIsFarTooLongForAnyKeyboardKey\",\"pressed\":true}", &m) < 0);
     CHECK(parse("{\"type\":\"res\x01" "et\"}", &m) < 0);
+
+    /* Resize: two whole numbers, bounded later by frames_clamp_size. */
+    CHECK(parse("{\"type\":\"resize\",\"width\":1920,\"height\":1080}", &m) == 0);
+    CHECK(m.type == CONTROL_RESIZE && m.width == 1920 && m.height == 1080);
+    CHECK(parse("{\"height\":0,\"type\":\"resize\",\"width\":4294967295}", &m) == 0);
+    CHECK(m.type == CONTROL_RESIZE && m.width == 4294967295u && m.height == 0);
+    CHECK(parse("{\"type\":\"resize\",\"width\":1920}", &m) < 0);                 /* no height */
+    CHECK(parse("{\"type\":\"resize\",\"width\":-1,\"height\":10}", &m) < 0);
+    CHECK(parse("{\"type\":\"resize\",\"width\":1.5,\"height\":10}", &m) < 0);
+    CHECK(parse("{\"type\":\"resize\",\"width\":1e3,\"height\":10}", &m) < 0);
+    CHECK(parse("{\"type\":\"resize\",\"width\":4294967296,\"height\":10}", &m) < 0);
+    CHECK(parse("{\"type\":\"resize\",\"width\":\"640\",\"height\":10}", &m) < 0);
+    CHECK(parse("{\"type\":\"resize\",\"width\":null,\"height\":10}", &m) < 0);
 }
 
 struct seen {
@@ -462,6 +477,241 @@ static void test_control_stream(void)
     big[sizeof big - 1] = '\n';
     CHECK(control_feed(&r, big, sizeof big, on_msg, &s) == 1);
     CHECK(control_feed(&r, "{\"type\":\"reset\"}\n", 17, on_msg, &s) == 0 && s.resets == 2);
+}
+
+
+/* ---- output size and scaling ---------------------------------------------- */
+
+static void clamped(uint32_t w, uint32_t h, uint32_t *ow, uint32_t *oh)
+{
+    *ow = w;
+    *oh = h;
+    frames_clamp_size(ow, oh);
+}
+
+static void test_clamp(void)
+{
+    uint32_t w, h;
+    clamped(1920, 1080, &w, &h);
+    CHECK(w == 1920 && h == 1080);
+    clamped(3840, 2160, &w, &h); /* 4K, double-buffered, fits 64 MiB */
+    CHECK(w == 3840 && h == 2160);
+    clamped(10, 0, &w, &h);
+    CHECK(w == FRAMES_MIN_EDGE && h == FRAMES_MIN_EDGE);
+    clamped(100000, 100, &w, &h);
+    CHECK(w == FRAMES_MAX_EDGE && h == 100);
+    /* 5K: shrunk by one factor to fit, its shape kept. */
+    clamped(5120, 2880, &w, &h);
+    CHECK(w == 3861 && h == 2172); /* romacs-doom.el's clamp gives the same */
+    CHECK((uint64_t)w * h <= FRAMES_MAX_PIXELS && (uint64_t)w * h > FRAMES_MAX_PIXELS * 99 / 100);
+    CHECK(w * 9 / 16 >= h - 1 && w * 9 / 16 <= h + 1);
+    CHECK(2 * (uint64_t)w * h * 4 <= (uint64_t)64 << 20);
+    clamped(UINT32_MAX, UINT32_MAX, &w, &h);
+    CHECK(w == 2896 && h == 2896);
+}
+
+static uint32_t at(const uint32_t *dst, uint32_t stride, uint32_t x, uint32_t y)
+{
+    return dst[(size_t)y * stride + x];
+}
+
+/* A source whose every pixel is distinct: 0x00XXXYYY-ish, never black. */
+static uint32_t *numbered_source(uint32_t w, uint32_t h)
+{
+    uint32_t *src = malloc((size_t)w * h * 4);
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++)
+            src[(size_t)y * w + x] = (x << 12 | y) + 1;
+    return src;
+}
+
+static void test_scale(void)
+{
+    uint32_t *src = numbered_source(WIDTH, HEIGHT);
+    struct scale s;
+
+    /* 1920x1080 (16:9): pillarboxed, 1728x1080 centred. */
+    CHECK(scale_init(&s, WIDTH, HEIGHT, 1920, 1080) == 0);
+    CHECK(s.w == 1728 && s.h == 1080 && s.x0 == 96 && s.y0 == 0);
+    uint32_t *dst = malloc(1920u * 1080 * 4);
+    memset(dst, 0x5a, 1920u * 1080 * 4);
+    scale_clear(&s, dst);
+    scale_blit(&s, src, dst);
+    CHECK(at(dst, 1920, 0, 0) == SCALE_BLACK && at(dst, 1920, 95, 540) == SCALE_BLACK);
+    CHECK(at(dst, 1920, 1824, 0) == SCALE_BLACK && at(dst, 1920, 1919, 1079) == SCALE_BLACK);
+    CHECK(at(dst, 1920, 96, 0) == (src[0] | SCALE_BLACK));
+    CHECK(at(dst, 1920, 1823, 1079) == (src[(size_t)HEIGHT * WIDTH - 1] | SCALE_BLACK));
+    /* Nearest neighbour: output (x, y) shows the source pixel under its centre. */
+    int exact = 1;
+    for (uint32_t y = 0; y < 1080; y += 13)
+        for (uint32_t x = 0; x < 1728; x += 17) {
+            uint32_t sx = (uint32_t)((x + 0.5) * WIDTH / 1728), sy = (uint32_t)((y + 0.5) * HEIGHT / 1080);
+            exact &= at(dst, 1920, 96 + x, y) == (src[(size_t)sy * WIDTH + sx] | SCALE_BLACK);
+        }
+    CHECK(exact);
+    scale_free(&s);
+    free(dst);
+
+    /* A taller output is letterboxed: 640x600 puts 640x400 at y 100. */
+    CHECK(scale_init(&s, WIDTH, HEIGHT, 640, 600) == 0);
+    CHECK(s.w == 640 && s.h == 400 && s.x0 == 0 && s.y0 == 100);
+    dst = malloc(640u * 600 * 4);
+    scale_clear(&s, dst);
+    scale_blit(&s, src, dst);
+    CHECK(at(dst, 640, 320, 99) == SCALE_BLACK && at(dst, 640, 320, 500) == SCALE_BLACK);
+    CHECK(memcmp(dst + 100 * 640, src, 4) != 0); /* alpha set */
+    int same = 1;
+    for (uint32_t i = 0; i < WIDTH * HEIGHT; i++)
+        same &= dst[100 * 640 + i] == (src[i] | SCALE_BLACK);
+    CHECK(same); /* 1:1 is a copy */
+    scale_free(&s);
+    free(dst);
+
+    /* Exactly 2x: each source pixel a 2x2 block. */
+    CHECK(scale_init(&s, WIDTH, HEIGHT, 1280, 800) == 0);
+    dst = malloc(1280u * 800 * 4);
+    scale_clear(&s, dst);
+    scale_blit(&s, src, dst);
+    int blocks = 1;
+    for (uint32_t y = 0; y < 800; y += 7)
+        for (uint32_t x = 0; x < 1280; x += 5)
+            blocks &= at(dst, 1280, x, y) == (src[(y / 2) * WIDTH + x / 2] | SCALE_BLACK);
+    CHECK(blocks);
+    scale_free(&s);
+    free(dst);
+
+    /* Smaller than the source still fits. */
+    CHECK(scale_init(&s, WIDTH, HEIGHT, 64, 64) == 0);
+    CHECK(s.w == 64 && s.h == 40 && s.y0 == 12);
+    scale_free(&s);
+
+    /* Speed: a frame at 1920x1080 and at 4K, the margins already black. */
+    const uint32_t sizes[][2] = { { 1920, 1080 }, { 3840, 2160 } };
+    for (int i = 0; i < 2; i++) {
+        uint32_t w = sizes[i][0], h = sizes[i][1];
+        CHECK(scale_init(&s, WIDTH, HEIGHT, w, h) == 0);
+        dst = malloc((size_t)w * h * 4);
+        scale_clear(&s, dst);
+        scale_blit(&s, src, dst);
+        enum { RUNS = 50 };
+        long start = 0;
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int r = 0; r < RUNS; r++)
+            scale_blit(&s, src, dst);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        start = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000;
+        double ms = start / 1000.0 / RUNS;
+        printf("scale_blit %ux%u: %.3f ms a frame\n", w, h, ms);
+        CHECK(ms < 20.0); /* loose: a 35 Hz frame is 28 ms */
+        scale_free(&s);
+        free(dst);
+    }
+    free(src);
+}
+
+/* The next record on FD, of class surface-frames and KIND, into BODY;
+ * its descriptor, if any, into *FD_OUT.  Whether it came. */
+static int expect_record(int fd, struct decoder *d, uint16_t kind, uint8_t *body, int *fd_out)
+{
+    struct wire_header h;
+    int fds[4];
+    size_t nfds = 0;
+    if (read_record(fd, d, &h, body, 256, fds, &nfds, 1000) != 1)
+        return 0;
+    if (fd_out)
+        *fd_out = nfds ? fds[0] : -1;
+    else
+        for (size_t i = 0; i < nfds; i++)
+            close(fds[i]);
+    return h.class_id == CLASS_SURFACE_FRAMES && h.kind == kind;
+}
+
+static int connect_to(const char *path);
+
+/* The producer in this process, against a peer on its socket: an equal
+ * frame is not painted again, and a resize maps a new region, unmaps the
+ * old one, and paints the last frame there, fitted and centred. */
+static void test_frames_in_process(void)
+{
+    char dir[] = "/tmp/romacs-doom-unit.XXXXXX", path[128];
+    CHECK(mkdtemp(dir) != NULL);
+    snprintf(path, sizeof path, "%s/frames.sock", dir);
+    struct frames f;
+    CHECK(frames_open(&f, path, WIDTH, HEIGHT) == 0);
+    uint32_t *a = numbered_source(WIDTH, HEIGHT), *b = numbered_source(WIDTH, HEIGHT);
+    b[0] = 0x123456;
+    frames_present(&f, a); /* staged before anyone connects */
+
+    int fd = connect_to(path);
+    CHECK(fd >= 0 && frames_on_readable(&f) == 0 && f.state == FRAMES_HANDSHAKE);
+    uint8_t hello[64], body[256];
+    size_t len = wire_hello_encode((uint32_t)getpid(), hello, sizeof hello);
+    CHECK(channel_send_record(fd, 0, CLASS_HELLO, KIND_HELLO, hello, (uint32_t)len, -1) == 0);
+    CHECK(frames_on_readable(&f) == 0 && f.state == FRAMES_READY);
+    struct decoder d;
+    decoder_init(&d);
+    struct wire_header h;
+    CHECK(read_record(fd, &d, &h, body, sizeof body, NULL, NULL, 1000) == 1 && h.class_id == CLASS_HELLO);
+    int region_fd = -1;
+    struct region_map map;
+    struct shm_paint paint;
+    CHECK(expect_record(fd, &d, KIND_REGION_MAP, body, &region_fd));
+    CHECK(wire_region_map_decode(body, REGION_MAP_LEN, &map) == 0 && map.region_id == 1 && map.size == 2 * SLOT);
+    close(region_fd);
+    CHECK(expect_record(fd, &d, KIND_SHM_PAINT, body, NULL));
+    CHECK(wire_shm_paint_decode(body, SHM_PAINT_LEN, &paint) == 0 && paint.seq == 1 && paint.region_id == 1);
+
+    uint64_t seq = 1;
+    uint8_t ack[ACK_LEN];
+    wire_ack_encode(&(struct ack){ 1, 1 }, ack);
+    CHECK(channel_send_record(fd, seq++, CLASS_SURFACE_FRAMES, KIND_ACK, ack, sizeof ack, -1) == 0);
+    CHECK(frames_on_readable(&f) == 0 && !f.in_flight);
+    /* The same frame again: nothing to paint. */
+    frames_present(&f, a);
+    CHECK(read_record(fd, &d, &h, body, sizeof body, NULL, NULL, 50) == 0);
+    frames_present(&f, b);
+    CHECK(expect_record(fd, &d, KIND_SHM_PAINT, body, NULL));
+    CHECK(wire_shm_paint_decode(body, SHM_PAINT_LEN, &paint) == 0 && paint.seq == 2);
+
+    /* Resize with paint 2 in flight: the new region, then the old one's
+     * unmap; the repaint waits for the ACK. */
+    CHECK(frames_resize(&f, 1000, 400) == 0);
+    CHECK(f.width == 1000 && f.height == 400 && f.region.id == 2);
+    CHECK(expect_record(fd, &d, KIND_REGION_MAP, body, &region_fd));
+    CHECK(wire_region_map_decode(body, REGION_MAP_LEN, &map) == 0);
+    CHECK(map.region_id == 2 && map.size == 2ull * 1000 * 400 * 4 && region_fd >= 0);
+    int seals = fcntl(region_fd, F_GET_SEALS);
+    CHECK(seals >= 0 && (seals & (F_SEAL_SHRINK | F_SEAL_GROW)) == (F_SEAL_SHRINK | F_SEAL_GROW));
+    CHECK(expect_record(fd, &d, KIND_REGION_UNMAP, body, NULL) && wire_get_u64(body) == 1);
+    CHECK(read_record(fd, &d, &h, body, sizeof body, NULL, NULL, 50) == 0);
+    wire_ack_encode(&(struct ack){ 1, 2 }, ack);
+    CHECK(channel_send_record(fd, seq++, CLASS_SURFACE_FRAMES, KIND_ACK, ack, sizeof ack, -1) == 0);
+    CHECK(frames_on_readable(&f) == 0);
+    CHECK(expect_record(fd, &d, KIND_SHM_PAINT, body, NULL));
+    CHECK(wire_shm_paint_decode(body, SHM_PAINT_LEN, &paint) == 0);
+    CHECK(paint.seq == 3 && paint.region_id == 2 && paint.width == 1000 && paint.height == 400);
+    CHECK(paint.stride == 4000 && paint.offset + 4000ull * 400 <= map.size);
+    const uint8_t *view = mmap(NULL, map.size, PROT_READ, MAP_SHARED, region_fd, 0);
+    CHECK(view != MAP_FAILED);
+    if (view != MAP_FAILED) {
+        const uint32_t *px = (const uint32_t *)(view + paint.offset);
+        CHECK(px[0] == SCALE_BLACK && px[179] == SCALE_BLACK && px[1000 * 400 - 1] == SCALE_BLACK);
+        CHECK(px[820] == SCALE_BLACK && px[819] == (b[WIDTH - 1] | SCALE_BLACK));
+        CHECK(px[180] == (b[0] | SCALE_BLACK) && px[399 * 1000 + 180] == (b[399 * WIDTH] | SCALE_BLACK));
+        munmap((void *)view, map.size);
+    }
+    close(region_fd);
+
+    /* The same size again: nothing sent.  Closing unmaps region 2. */
+    CHECK(frames_resize(&f, 1000, 400) == 0);
+    CHECK(read_record(fd, &d, &h, body, sizeof body, NULL, NULL, 50) == 0);
+    frames_close(&f);
+    CHECK(expect_record(fd, &d, KIND_REGION_UNMAP, body, NULL) && wire_get_u64(body) == 2);
+    close(fd);
+    rmdir(dir);
+    free(a);
+    free(b);
 }
 
 /* ---- the program, end to end --------------------------------------------- */
@@ -623,7 +873,10 @@ struct peer {
     int seq_ok;         /* its record seqs went 0, 1, 2, ... */
 };
 
-static int peer_connect(struct peer *p, struct child *c)
+/* Connect P to C, whose first region is REGION, for WIDTH x HEIGHT
+ * frames. */
+static int peer_connect_at(struct peer *p, struct child *c, uint64_t region, uint32_t width,
+                           uint32_t height)
 {
     char line[256];
     read_out(c, line, sizeof line, 3000, 1);
@@ -657,7 +910,8 @@ static int peer_connect(struct peer *p, struct child *c)
     struct region_map map = { 0, 0 };
     CHECK(h.seq == 1 && h.class_id == CLASS_SURFACE_FRAMES && h.kind == KIND_REGION_MAP);
     p->their_seq = 1;
-    CHECK(wire_region_map_decode(body, h.len, &map) == 0 && map.region_id == 1 && map.size == 2 * SLOT);
+    CHECK(wire_region_map_decode(body, h.len, &map) == 0 && map.region_id == region
+          && map.size == 2ull * width * height * 4);
     CHECK(nfds == 1);
     if (nfds != 1)
         return -1;
@@ -672,6 +926,11 @@ static int peer_connect(struct peer *p, struct child *c)
     /* Connected: the socket is gone from the file system. */
     CHECK(stat(c->path, &st) < 0 && errno == ENOENT);
     return p->region == MAP_FAILED ? -1 : 0;
+}
+
+static int peer_connect(struct peer *p, struct child *c)
+{
+    return peer_connect_at(p, c, 1, WIDTH, HEIGHT);
 }
 
 static int peer_paint(struct peer *p, struct shm_paint *paint, int timeout_ms)
@@ -706,18 +965,25 @@ static uint32_t pixel(const struct peer *p, const struct shm_paint *paint, uint3
     return v;
 }
 
-static void check_paint(const struct peer *p, const struct shm_paint *paint, uint64_t seq)
+static void check_paint_at(const struct peer *p, const struct shm_paint *paint, uint64_t seq,
+                           uint64_t region, uint32_t width, uint32_t height)
 {
-    CHECK(paint->producer == 1 && paint->seq == seq && paint->region_id == 1);
-    CHECK(paint->width == WIDTH && paint->height == HEIGHT && paint->stride == WIDTH * 4);
+    uint64_t slot = (uint64_t)width * height * 4;
+    CHECK(paint->producer == 1 && paint->seq == seq && paint->region_id == region);
+    CHECK(paint->width == width && paint->height == height && paint->stride == width * 4);
     CHECK(paint->format == FORMAT_BGRA8_SRGB);
-    CHECK(paint->offset == 0 || paint->offset == SLOT);
+    CHECK(paint->offset == 0 || paint->offset == slot);
     CHECK(paint->offset + (uint64_t)paint->stride * paint->height <= p->size);
     int opaque = 1;
-    for (uint32_t y = 0; y < HEIGHT; y += 37)
-        for (uint32_t x = 0; x < WIDTH; x += 41)
+    for (uint32_t y = 0; y < height; y += 37)
+        for (uint32_t x = 0; x < width; x += 41)
             opaque &= (pixel(p, paint, x, y) >> 24) == 0xff;
     CHECK(opaque);
+}
+
+static void check_paint(const struct peer *p, const struct shm_paint *paint, uint64_t seq)
+{
+    check_paint_at(p, paint, seq, 1, WIDTH, HEIGHT);
 }
 
 static void test_pattern_end_to_end(const char *program)
@@ -777,6 +1043,81 @@ static void test_pattern_end_to_end(const char *program)
     munmap((void *)p.region, p.size);
     close(p.fd);
 out:
+    cleanup_child(&c);
+}
+
+
+/* A resize line: the program maps a 1000x400 region as 2, unmaps 1, and
+ * paints the pattern there pillarboxed, its centre square where the
+ * source's centre lands. */
+static void test_pattern_resize(const char *program)
+{
+    static const char *const args[] = { "--test-pattern", NULL };
+    struct child c;
+    struct peer p;
+    CHECK(spawn(&c, program, args) == 0);
+    if (peer_connect(&p, &c) < 0)
+        goto out;
+    struct shm_paint a, b;
+    CHECK(peer_paint(&p, &a, 2000) == 1);
+    CHECK(send_line(&c, "{\"type\":\"resize\",\"width\":1000,\"height\":400}\n") == 0);
+    uint8_t body[256];
+    int region_fd = -1;
+    struct region_map map = { 0, 0 };
+    CHECK(expect_record(p.fd, &p.d, KIND_REGION_MAP, body, &region_fd));
+    CHECK(wire_region_map_decode(body, REGION_MAP_LEN, &map) == 0 && map.region_id == 2);
+    CHECK(map.size == 2ull * 1000 * 400 * 4 && region_fd >= 0);
+    CHECK(expect_record(p.fd, &p.d, KIND_REGION_UNMAP, body, NULL) && wire_get_u64(body) == 1);
+    munmap((void *)p.region, p.size);
+    p.region = mmap(NULL, map.size, PROT_READ, MAP_SHARED, region_fd, 0);
+    p.size = map.size;
+    close(region_fd);
+    CHECK(p.region != MAP_FAILED);
+    if (p.region == MAP_FAILED)
+        goto out;
+    peer_ack(&p, a.seq);
+    CHECK(peer_paint(&p, &b, 1000) == 1);
+    check_paint_at(&p, &b, a.seq + 1, 2, 1000, 400);
+    CHECK(pixel(&p, &b, 10, 200) == SCALE_BLACK && pixel(&p, &b, 990, 200) == SCALE_BLACK);
+    CHECK((pixel(&p, &b, 180 + WIDTH / 2, HEIGHT / 2) & 0xffffffu) == 0xffffffu);
+    /* Out of bounds: clamped, not refused. */
+    CHECK(send_line(&c, "{\"type\":\"resize\",\"width\":1,\"height\":99999999}\n") == 0);
+    CHECK(expect_record(p.fd, &p.d, KIND_REGION_MAP, body, &region_fd));
+    CHECK(wire_region_map_decode(body, REGION_MAP_LEN, &map) == 0 && map.region_id == 3);
+    CHECK(map.size == 2ull * FRAMES_MIN_EDGE * FRAMES_MAX_EDGE * 4);
+    close(region_fd);
+    close(c.in);
+    c.in = -1;
+    CHECK(reap(&c, 3000) == 0);
+    munmap((void *)p.region, p.size);
+    close(p.fd);
+out:
+    cleanup_child(&c);
+}
+
+/* A resize before Romacs connects changes the region it is first given. */
+static void test_pattern_resize_early(const char *program)
+{
+    static const char *const args[] = { "--test-pattern", NULL };
+    struct child c;
+    struct peer p;
+    CHECK(spawn(&c, program, args) == 0);
+    /* The ready line is read by peer_connect_at; the resize waits behind
+     * it in the pipe, and is read well before the connection. */
+    CHECK(send_line(&c, "{\"type\":\"resize\",\"width\":640,\"height\":600}\n") == 0);
+    usleep(200000);
+    if (peer_connect_at(&p, &c, 2, 640, 600) == 0) {
+        struct shm_paint paint;
+        CHECK(peer_paint(&p, &paint, 2000) == 1);
+        check_paint_at(&p, &paint, 1, 2, 640, 600);
+        CHECK(pixel(&p, &paint, 320, 50) == SCALE_BLACK && pixel(&p, &paint, 320, 550) == SCALE_BLACK);
+        CHECK((pixel(&p, &paint, WIDTH / 2, 100 + HEIGHT / 2) & 0xffffffu) == 0xffffffu);
+        close(c.in);
+        c.in = -1;
+        CHECK(reap(&c, 3000) == 0);
+        munmap((void *)p.region, p.size);
+        close(p.fd);
+    }
     cleanup_child(&c);
 }
 
@@ -946,6 +1287,24 @@ static const char *find_wad(char *buf, size_t cap)
     return access(buf, R_OK) == 0 ? buf : NULL;
 }
 
+/* CPU time PID has used, in clock ticks. */
+static long cpu_ticks(pid_t pid)
+{
+    char path[64], text[1024];
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    FILE *f = fopen(path, "r");
+    size_t n = f ? fread(text, 1, sizeof text - 1, f) : 0;
+    if (f)
+        fclose(f);
+    text[n] = '\0';
+    const char *after = strrchr(text, ')');
+    unsigned long utime = 0, stime = 0;
+    if (!after || sscanf(after + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &utime,
+                         &stime) != 2)
+        return -1;
+    return (long)(utime + stime);
+}
+
 static void test_doom_end_to_end(const char *program)
 {
     char buf[512];
@@ -954,14 +1313,18 @@ static void test_doom_end_to_end(const char *program)
         printf("skipped: real Doom (no WAD; run `make fetch-freedoom` or set ROMACS_DOOM_TEST_WAD)\n");
         return;
     }
-    const char *args[] = { "-iwad", wad, NULL };
+    /* In a level, turning: every tic shows a new frame.  An unchanged
+     * frame (the title screen) is painted once. */
+    const char *args[] = { "-iwad", wad, "-warp", "1", "1", NULL };
     struct child c;
     struct peer p;
     CHECK(spawn(&c, program, args) == 0);
     if (peer_connect(&p, &c) < 0)
         goto out;
+    CHECK(send_line(&c, "{\"type\":\"key\",\"code\":\"ArrowLeft\",\"pressed\":true}\n") == 0);
     struct shm_paint paint = { 0 };
     int frames = 0, lit = 0;
+    long cpu = cpu_ticks(c.pid);
     long end = now_ms() + 2000;
     while (now_ms() < end && peer_paint(&p, &paint, 1000) == 1) {
         frames++;
@@ -971,9 +1334,12 @@ static void test_doom_end_to_end(const char *program)
     for (uint32_t y = 0; y < HEIGHT; y += 7)
         for (uint32_t x = 0; x < WIDTH; x += 7)
             lit += (pixel(&p, &paint, x, y) & 0xffffffu) != 0;
-    printf("real Doom: %d frames in 2 s, %d of %u sampled pixels lit\n", frames, lit,
-           (HEIGHT / 7 + 1) * (WIDTH / 7 + 1));
-    CHECK(frames >= 20);
+    cpu = cpu_ticks(c.pid) - cpu;
+    double busy = 100.0 * (double)cpu / (double)sysconf(_SC_CLK_TCK) / 2.0;
+    printf("real Doom: %d frames in 2 s, %d of %u sampled pixels lit, %.0f%% of a CPU\n", frames,
+           lit, (HEIGHT / 7 + 1) * (WIDTH / 7 + 1), busy);
+    CHECK(busy < 80.0); /* loose: it sleeps between tics, it does not spin */
+    CHECK(frames >= 20 && frames <= 75); /* turning, at Doom's 35 tics a second */
     CHECK(lit > 100);
     /* Menu keys and a reset flow through without killing it. */
     CHECK(send_line(&c, "{\"type\":\"key\",\"code\":\"Escape\",\"pressed\":true}\n"
@@ -1048,9 +1414,14 @@ int main(int argc, char **argv)
     test_input();
     test_control_parse();
     test_control_stream();
+    test_clamp();
+    test_scale();
+    test_frames_in_process();
     char *program = argc > 1 ? realpath(argv[1], NULL) : NULL;
     if (program) {
         test_pattern_end_to_end(program);
+        test_pattern_resize(program);
+        test_pattern_resize_early(program);
         test_exit_paths(program);
         test_doom_end_to_end(program);
         test_doom_menu_quit(program);

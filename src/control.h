@@ -3,6 +3,7 @@
  * One flat JSON object per line:
  *   {"type":"key","code":"KeyW","pressed":true,"repeat":false}
  *   {"type":"reset"}
+ *   {"type":"resize","width":1920,"height":1080}   device pixels
  *   {"type":"quit"}
  * Unknown keys are ignored; anything else on a line makes it malformed. */
 #ifndef ROMACS_DOOM_CONTROL_H
@@ -10,6 +11,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #define CONTROL_MAX_LINE 1024
 #define CONTROL_MAX_CODE 32
@@ -17,6 +19,7 @@
 enum control_type {
     CONTROL_KEY,
     CONTROL_RESET,
+    CONTROL_RESIZE,
     CONTROL_QUIT,
 };
 
@@ -25,6 +28,7 @@ struct control_msg {
     char code[CONTROL_MAX_CODE];
     bool pressed;
     bool repeat;
+    uint32_t width, height; /* a resize's, unbounded: frames_clamp_size bounds them */
 };
 
 /* Parse LINE of LEN bytes (no newline).  0, or -1 when malformed. */
