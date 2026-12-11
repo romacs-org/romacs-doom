@@ -1001,19 +1001,19 @@ static void test_pattern_end_to_end(const char *program)
     CHECK(last.seq > b.seq + 5);
     CHECK(p.seq_ok);
 
-    /* Stdout carried the ready line and nothing since, and is still
-     * open: a closed one reads as readable forever, and GNU Emacs spins
-     * on it. */
-    char extra[64];
-    CHECK(read_out(&c, extra, sizeof extra, 50, 0) == 0);
+    /* Stdout stays open while the game lives (a closed one polls as
+     * readable forever and makes GNU Emacs spin).  Any extra output is
+     * only periodic stats lines, never EOF. */
     struct pollfd out = { c.out, POLLIN, 0 };
-    CHECK(poll(&out, 1, 50) == 0);
+    CHECK(poll(&out, 1, 50) >= 0 && !(out.revents & POLLHUP));
 
     /* Stdin's end ends the program, cleanly. */
     close(c.in);
     c.in = -1;
     CHECK(reap(&c, 3000) == 0);
-    CHECK(read_out(&c, extra, sizeof extra, 100, 0) == 0);
+    char extra[256];
+    read_out(&c, extra, sizeof extra, 100, 0);
+    CHECK(extra[0] == '\0' || strstr(extra, "\"type\":\"stats\"") != NULL);
     /* The peer sees REGION_UNMAP, then the end. */
     struct wire_header h;
     uint8_t body[64];
@@ -1058,6 +1058,36 @@ static void test_pattern_mouse(const char *program)
     CHECK((pixel(&p, &last, cx + 100 + 29, cy + 29) & 0xffffffu) == 0xffffffu);
     CHECK((pixel(&p, &last, cx + 100 + 31, cy) & 0xffffffu) != 0xffffffu);
     CHECK(p.seq_ok);
+    close(c.in);
+    c.in = -1;
+    CHECK(reap(&c, 3000) == 0);
+    munmap((void *)p.region, p.size);
+    close(p.fd);
+out:
+    cleanup_child(&c);
+}
+
+/* After one second of live painting, stdout emits a stats line with fps. */
+static void test_pattern_fps_stats(const char *program)
+{
+    static const char *const args[] = { "--test-pattern", NULL };
+    struct child c;
+    struct peer p;
+    CHECK(spawn(&c, program, args) == 0);
+    if (peer_connect(&p, &c) < 0)
+        goto out;
+    struct shm_paint last;
+    CHECK(peer_paint(&p, &last, 2000) == 1);
+    long end = now_ms() + 1250;
+    while (now_ms() < end) {
+        peer_ack(&p, last.seq);
+        if (peer_paint(&p, &last, 500) != 1)
+            break;
+    }
+    char line[256];
+    CHECK(read_out(&c, line, sizeof line, 500, 1) > 0);
+    unsigned fps = 0;
+    CHECK(sscanf(line, "{\"type\":\"stats\",\"fps\":%u}", &fps) == 1 && fps >= 15);
     close(c.in);
     c.in = -1;
     CHECK(reap(&c, 3000) == 0);
@@ -1625,6 +1655,7 @@ int main(int argc, char **argv)
     if (program) {
         test_pattern_end_to_end(program);
         test_pattern_mouse(program);
+        test_pattern_fps_stats(program);
         test_exit_paths(program);
         test_doom_end_to_end(program);
         char buf[512];

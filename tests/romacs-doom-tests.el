@@ -361,7 +361,8 @@ each shows it whole; the others closed, it grows to the one left."
 `romacs-doom-tests--fullscreen', starting `maximized', not set."
   (declare (indent 0))
   `(let ((romacs-doom-tests--fullscreen 'maximized)
-         (frame-parameter (symbol-function 'frame-parameter)))
+         (frame-parameter (symbol-function 'frame-parameter))
+         (set-frame-parameter (symbol-function 'set-frame-parameter)))
      (cl-letf (((symbol-function 'display-graphic-p) #'always)
                ((symbol-function 'frame-parameter)
                 (lambda (frame parameter)
@@ -369,9 +370,10 @@ each shows it whole; the others closed, it grows to the one left."
                       romacs-doom-tests--fullscreen
                     (funcall frame-parameter frame parameter))))
                ((symbol-function 'set-frame-parameter)
-                (lambda (_frame parameter value)
-                  (should (eq parameter 'fullscreen))
-                  (setq romacs-doom-tests--fullscreen value))))
+                (lambda (frame parameter value)
+                  (if (eq parameter 'fullscreen)
+                      (setq romacs-doom-tests--fullscreen value)
+                    (funcall set-frame-parameter frame parameter value)))))
        ,@body)))
 
 (ert-deftest romacs-doom-fullscreen ()
@@ -556,6 +558,47 @@ buffer behind, and says so."
           (kill-buffer "*Doom*"))
         (delete-directory runtime t)
         (delete-directory data t)))))
+
+(ert-deftest romacs-doom-key-remaps ()
+  "Emacs C-n/C-p/C-f/C-b chords remap to arrows and release cleanly even
+after Control goes up; plain keys, custom remaps, silencing and reset work."
+  (with-temp-buffer
+    ;; Default chords: press with control, release after control is already up.
+    (should (equal (romacs-doom--translate-key (current-buffer) "KeyN" t nil '(control))
+                   "ArrowDown"))
+    (should (equal (romacs-doom--translate-key (current-buffer) "KeyN" t t nil)
+                   "ArrowDown"))
+    (should (equal (romacs-doom--translate-key (current-buffer) "KeyN" nil nil nil)
+                   "ArrowDown"))
+    ;; Plain n/p still pass through untouched.
+    (should (equal (romacs-doom--translate-key (current-buffer) "KeyN" t nil nil) "KeyN"))
+    (should (equal (romacs-doom--translate-key (current-buffer) "KeyP" t nil '(control))
+                   "ArrowUp"))
+    (should (equal (romacs-doom--translate-key (current-buffer) "KeyF" t nil '(control))
+                   "ArrowRight"))
+    (should (equal (romacs-doom--translate-key (current-buffer) "KeyB" t nil '(control))
+                   "ArrowLeft"))
+    ;; Reset drops active remaps so a later release does not send a stale arrow.
+    (should (eq (romacs-doom--translate-key (current-buffer) 'reset nil nil nil) 'reset))
+    (should (equal (romacs-doom--translate-key (current-buffer) "KeyP" nil nil nil) "KeyP"))
+    ;; Custom per-key remap and nil silencing.
+    (let ((romacs-doom-key-remaps '(("KeyH" . "ArrowLeft") ("ControlLeft" . nil))))
+      (should (equal (romacs-doom--translate-key (current-buffer) "KeyH" t nil nil) "ArrowLeft"))
+      (should (equal (romacs-doom--translate-key (current-buffer) "KeyH" nil nil nil) "ArrowLeft"))
+      (should-not (romacs-doom--translate-key (current-buffer) "ControlLeft" t nil '(control)))
+      (should-not (romacs-doom--translate-key (current-buffer) "ControlLeft" nil nil nil)))))
+
+(ert-deftest romacs-doom-fps-header ()
+  "Stats lines update `romacs-doom--fps' and appear in the header line."
+  (with-temp-buffer
+    (setq-local romacs-doom--status "running"
+                romacs-doom--wad-file "/tmp/freedoom1.wad"
+                romacs-doom--surface 17
+                header-line-format '(:eval (romacs-doom--header-line)))
+    (should-not (string-match-p "fps" (romacs-doom--header-line)))
+    (romacs-doom--on-line (current-buffer) "{\"type\":\"stats\",\"fps\":35}")
+    (should (eql romacs-doom--fps 35))
+    (should (string-match-p "35 fps" (romacs-doom--header-line)))))
 
 (ert-deftest romacs-doom-needs-option-b ()
   "Without Romacs's pointer capture the game is refused, plainly."

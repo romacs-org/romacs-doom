@@ -18,6 +18,10 @@ struct session session;
 
 static struct control_reader control;
 static volatile sig_atomic_t stop_signal;
+static int control_out = -1;
+static uint32_t fps_window_start;
+static uint32_t fps_frames;
+static bool fps_started;
 
 static void on_signal(int signo)
 {
@@ -109,6 +113,40 @@ void session_start(const char *path, uint32_t width, uint32_t height)
      * exit: GNU Emacs takes the end of a live process's output for
      * nothing, and polls it without rest until the process exits. */
     announce(out, path, width, height);
+    int out_flags = fcntl(out, F_GETFL);
+    if (out_flags >= 0)
+        fcntl(out, F_SETFL, out_flags | O_NONBLOCK);
+    control_out = out;
+    fps_started = false;
+    fps_frames = 0;
+}
+
+/* Report average frame rate once per second on the private control stdout.
+ * Non-blocking: a full pipe simply skips the sample instead of stalling. */
+static void report_fps(void)
+{
+    if (control_out < 0 || session.frames.state != FRAMES_READY)
+        return;
+    uint32_t now = session_ticks_ms();
+    if (!fps_started) {
+        fps_started = true;
+        fps_window_start = now;
+        fps_frames = 1;
+        return;
+    }
+    fps_frames++;
+    uint32_t elapsed = now - fps_window_start;
+    if (elapsed < 1000)
+        return;
+    uint32_t fps = (uint32_t)(((uint64_t)fps_frames * 1000u + elapsed / 2u) / elapsed);
+    fps_window_start = now;
+    fps_frames = 0;
+    char line[64];
+    int n = snprintf(line, sizeof line, "{\"type\":\"stats\",\"fps\":%u}\n", fps);
+    if (n > 0 && (size_t)n < sizeof line) {
+        ssize_t ignored = write(control_out, line, (size_t)n);
+        (void)ignored;
+    }
 }
 
 static void on_control(const struct control_msg *msg, void *data)
@@ -185,6 +223,7 @@ void session_present(const uint32_t *pixels)
     frames_present(&session.frames, pixels);
     if (session.frames.state == FRAMES_CLOSED)
         end();
+    report_fps();
 }
 
 uint32_t session_ticks_ms(void)

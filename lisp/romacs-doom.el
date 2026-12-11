@@ -122,6 +122,23 @@ nil walks forward and back with it, as vanilla Doom did."
   :type 'boolean
   :group 'romacs-doom)
 
+(defcustom romacs-doom-key-remaps
+  '(((control "KeyN") . "ArrowDown")
+    ((control "KeyP") . "ArrowUp")
+    ((control "KeyF") . "ArrowRight")
+    ((control "KeyB") . "ArrowLeft"))
+  "Remappings applied to physical key edges before sending them to Doom.
+Each entry is (SPEC . TARGET).  SPEC is either a W3C key code string
+\(such as \"KeyH\") or a chord list (MOD ... CODE) (such as
+\(control \"KeyN\")) where every listed modifier must be held; the first
+matching entry wins.  TARGET is a replacement W3C key code string, or
+nil to ignore the key completely (for instance (\"ControlLeft\" . nil)).
+Active remaps are tracked per physical key so releasing a key after its
+modifier still releases TARGET cleanly."
+  :type '(alist :key-type (choice string (repeat (choice symbol string)))
+                :value-type (choice string (const :tag "Ignore" nil)))
+  :group 'romacs-doom)
+
 (defcustom romacs-doom-extra-arguments nil
   "More arguments for Doom, such as (\"-warp\" \"1\" \"1\" \"-skill\" \"3\")."
   :type '(repeat string)
@@ -232,8 +249,11 @@ romacs-game-doom repository, put a WAD in %s, or set `romacs-doom-wad'"
 (defvar-local romacs-doom--size nil
   "The surface's size, (WIDTH HEIGHT) in the frame's pixels.")
 (defvar-local romacs-doom--captured nil "Whether the game has the pointer.")
+(defvar-local romacs-doom--fps nil "Recent frames per second reported by the game, or nil.")
 (defvar-local romacs-doom--buttons 0
   "The mouse buttons held in the game, as Doom's bits.")
+(defvar-local romacs-doom--held-remaps nil
+  "Alist of (PHYSICAL-CODE . SENT-CODE) for currently held remapped keys.")
 (defun romacs-doom--live-p (buffer)
   "Whether BUFFER is a Doom buffer whose game runs."
   (and (buffer-live-p buffer)
@@ -343,6 +363,40 @@ whose windows changed size.  For the window change functions."
 
 ;;;; Keys
 
+(defun romacs-doom--remap-match-p (spec code modifiers)
+  "Whether remap SPEC matches physical key CODE with MODIFIERS held."
+  (cond ((stringp spec) (equal spec code))
+        ((consp spec)
+         (and (equal (car (last spec)) code)
+              (seq-every-p (lambda (mod) (memq mod modifiers)) (butlast spec))))))
+
+(defun romacs-doom--lookup-remap (code modifiers remaps)
+  "First (SPEC . TARGET) in REMAPS matching CODE and MODIFIERS, or nil."
+  (seq-find (lambda (entry) (romacs-doom--remap-match-p (car entry) code modifiers))
+            remaps))
+
+(defun romacs-doom--translate-key (buffer code pressed repeat modifiers)
+  "Translate physical key edge CODE for BUFFER via `romacs-doom-key-remaps'.
+Tracks active remaps in `romacs-doom--held-remaps' so releases still
+match the key that went down, and returns nil when a key is ignored."
+  (with-current-buffer buffer
+    (cond
+     ((eq code 'reset) (setq romacs-doom--held-remaps nil) 'reset)
+     ((not (stringp code)) nil)
+     ((and pressed repeat)
+      (if-let* ((held (assoc code romacs-doom--held-remaps))) (cdr held) code))
+     (pressed
+      (setq romacs-doom--held-remaps (assoc-delete-all code romacs-doom--held-remaps))
+      (if-let* ((match (romacs-doom--lookup-remap code modifiers romacs-doom-key-remaps)))
+          (progn (push (cons code (cdr match)) romacs-doom--held-remaps) (cdr match))
+        code))
+     (t
+      (if-let* ((held (assoc code romacs-doom--held-remaps)))
+          (progn (setq romacs-doom--held-remaps
+                       (assoc-delete-all code romacs-doom--held-remaps))
+                 (cdr held))
+        code)))))
+
 (defun romacs-doom--key-message (code pressed repeat)
   "The control message for a key edge of CODE, PRESSED and REPEAT, or nil.
 CODE is a W3C key code string, or `reset' when every key was let go."
@@ -352,13 +406,14 @@ CODE is a W3C key code string, or `reset' when every key was let go."
            (pressed . ,(if pressed t :false))
            (repeat . ,(if repeat t :false))))))
 
-(defun romacs-doom--key-edge (code pressed repeat _modifiers)
-  "Send the key edge of CODE, PRESSED and REPEAT to the game shown in the
-selected window.  For `romacs-key-edge-function'."
+(defun romacs-doom--key-edge (code pressed repeat modifiers)
+  "Send the key edge of CODE, PRESSED, REPEAT and MODIFIERS to the game
+shown in the selected window.  For `romacs-key-edge-function'."
   (let ((buffer (window-buffer (selected-window))))
     (when (romacs-doom--live-p buffer)
       (romacs-doom--track-focus)
-      (when-let* ((message (romacs-doom--key-message code pressed repeat)))
+      (when-let* ((translated (romacs-doom--translate-key buffer code pressed repeat modifiers))
+                  (message (romacs-doom--key-message translated pressed repeat)))
         (romacs-doom--send buffer message)))))
 
 ;;;; Mouse
@@ -380,7 +435,8 @@ Doom's DY walks forward when positive; the pointer's goes down."
 (defun romacs-doom--let-go (buffer)
   "Release every key and button held in BUFFER's game."
   (with-current-buffer buffer
-    (setq romacs-doom--buttons 0))
+    (setq romacs-doom--buttons 0
+          romacs-doom--held-remaps nil))
   (romacs-doom--send buffer '((type . "reset"))))
 
 (defun romacs-doom--set-captured (buffer captured)
@@ -475,11 +531,12 @@ is ESC, the prefix of every Meta key."
 
 (defun romacs-doom--header-line ()
   "The header line of a Doom buffer."
-  (let ((title (format " Doom · %s · %s%s  "
+  (let ((title (format " Doom · %s · %s%s%s  "
                        (if romacs-doom--wad-file
                            (file-name-nondirectory romacs-doom--wad-file)
                          "no WAD")
                        romacs-doom--status
+                       (if romacs-doom--fps (format " · %d fps" romacs-doom--fps) "")
                        (cond ((not romacs-doom--surface) "")
                              (romacs-doom--captured " · mouse: locked")
                              (t " · click to aim")))))
@@ -527,13 +584,21 @@ usual.
 (defun romacs-doom--on-line (buffer line)
   "Act on control LINE from BUFFER's game."
   (when-let* ((message (ignore-errors (json-parse-string line :object-type 'alist)))
-              ((equal (alist-get 'type message) "ready")))
-    (condition-case err
-        (romacs-doom--show buffer)
-      (error
-       (romacs-doom--set-status buffer (format "cannot show frames: %s"
-                                               (error-message-string err)))
-       (romacs-doom--stop buffer)))))
+              (type (alist-get 'type message)))
+    (cond
+     ((equal type "ready")
+      (condition-case err
+          (romacs-doom--show buffer)
+        (error
+         (romacs-doom--set-status buffer (format "cannot show frames: %s"
+                                                 (error-message-string err)))
+         (romacs-doom--stop buffer))))
+     ((equal type "stats")
+      (let ((fps (alist-get 'fps message)))
+        (when (and (numberp fps) (buffer-live-p buffer))
+          (with-current-buffer buffer
+            (setq romacs-doom--fps (round fps))
+            (when header-line-format (force-mode-line-update)))))))))
 
 (defun romacs-doom--filter (process output)
   "Split PROCESS's OUTPUT into control lines."
@@ -572,7 +637,8 @@ directory, BUFFER's game held."
   (with-current-buffer buffer
     (romacs-doom--surface-close romacs-doom--stream romacs-doom--surface)
     (setq romacs-doom--stream nil
-          romacs-doom--surface nil)
+          romacs-doom--surface nil
+          romacs-doom--fps nil)
     (when (and romacs-doom--socket-dir (file-directory-p romacs-doom--socket-dir))
       (ignore-errors (delete-directory romacs-doom--socket-dir t)))
     (setq romacs-doom--socket-dir nil)))
