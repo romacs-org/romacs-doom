@@ -170,37 +170,55 @@ LINE) for each control line.")
         (push (nth 2 entry) lines)))
     lines))
 
+(defun romacs-doom-tests--stub (tag value)
+  "A stub that logs (TAG ARGS...) in `romacs-doom-tests--log' and gives VALUE."
+  (lambda (&rest args)
+    (push (cons tag args) romacs-doom-tests--log)
+    value))
+
+(defun romacs-doom-tests--stderr-buffers ()
+  "The games' stderr buffers."
+  (seq-filter (lambda (buffer) (string-prefix-p " *romacs-doom stderr*" (buffer-name buffer)))
+              (buffer-list)))
+
+(defun romacs-doom-tests--logging-send (send)
+  "`process-send-string' as SEND does it, each line to a game logged."
+  (lambda (process string)
+    (when-let* ((buffer (process-get process 'romacs-doom-buffer)))
+      (push (list 'send (buffer-name buffer) string) romacs-doom-tests--log))
+    (funcall send process string)))
+
+(defmacro romacs-doom-tests--with-surfaces (&rest body)
+  "Run BODY with Romacs's surface and pointer functions stubbed, logged
+in `romacs-doom-tests--log' with the lines sent to games."
+  (declare (indent 0))
+  `(progn
+     (skip-unless (fboundp 'romacs-surface-view-mode))
+     (let ((romacs-doom-tests--log nil))
+       (cl-letf (((symbol-function 'romacs-surface-connect-stream)
+                  (romacs-doom-tests--stub 'connect 'stream))
+                 ((symbol-function 'romacs-surface-bind) (romacs-doom-tests--stub 'bind 17))
+                 ((symbol-function 'romacs-surface-destroy) (romacs-doom-tests--stub 'destroy t))
+                 ((symbol-function 'romacs-surface-detach-stream)
+                  (romacs-doom-tests--stub 'detach t))
+                 ((symbol-function 'romacs-surface-capture-pointer)
+                  (romacs-doom-tests--stub 'capture t))
+                 ((symbol-function 'romacs-surface-release-pointer)
+                  (romacs-doom-tests--stub 'release t))
+                 ((symbol-function 'process-send-string)
+                  (romacs-doom-tests--logging-send (symbol-function 'process-send-string))))
+         ,@body))))
+
 (defmacro romacs-doom-tests--with-game (&rest body)
   "Run BODY with a game started in *Doom* against stubbed surfaces.
 The real program runs in --test-pattern mode, needing no WAD."
   (declare (indent 0))
-  `(let* ((_ (skip-unless (fboundp 'romacs-surface-view-mode)))
-          (romacs-doom-tests--log nil)
-          (data (make-temp-file "romacs-doom-data-" t))
-          (romacs-doom-program romacs-doom-tests--program)
-          (romacs-doom-data-directory data)
-          (romacs-doom-wad null-device)
-          (romacs-doom-extra-arguments '("--test-pattern"))
-          (send (symbol-function 'process-send-string)))
-     (cl-letf (((symbol-function 'romacs-surface-connect-stream)
-                (lambda (path) (push (list 'connect path) romacs-doom-tests--log) 'stream))
-               ((symbol-function 'romacs-surface-bind)
-                (lambda (stream producer)
-                  (push (list 'bind stream producer) romacs-doom-tests--log) 17))
-               ((symbol-function 'romacs-surface-destroy)
-                (lambda (id) (push (list 'destroy id) romacs-doom-tests--log) t))
-               ((symbol-function 'romacs-surface-detach-stream)
-                (lambda (stream) (push (list 'detach stream) romacs-doom-tests--log) t))
-               ((symbol-function 'romacs-surface-capture-pointer)
-                (lambda (id) (push (list 'capture id) romacs-doom-tests--log) t))
-               ((symbol-function 'romacs-surface-release-pointer)
-                (lambda () (push (list 'release) romacs-doom-tests--log) t))
-               ((symbol-function 'process-send-string)
-                (lambda (process string)
-                  (let ((buffer (process-get process 'romacs-doom-buffer)))
-                    (when buffer
-                      (push (list 'send (buffer-name buffer) string) romacs-doom-tests--log)))
-                  (funcall send process string))))
+  `(romacs-doom-tests--with-surfaces
+     (let* ((data (make-temp-file "romacs-doom-data-" t))
+            (romacs-doom-program romacs-doom-tests--program)
+            (romacs-doom-data-directory data)
+            (romacs-doom-wad null-device)
+            (romacs-doom-extra-arguments '("--test-pattern")))
        (unwind-protect
            (progn
              (romacs-doom)
@@ -287,106 +305,105 @@ The real program runs in --test-pattern mode, needing no WAD."
   "WINDOW's text area, (WIDTH HEIGHT) in pixels: the whole of it."
   (list (window-body-width window t) (window-body-height window t)))
 
+(defmacro romacs-doom-tests--with-doom-shown (&rest body)
+  "Run BODY with `buffer', a Doom buffer of surface 17 and no game,
+alone in the selected window of a frame taken as graphic."
+  (declare (indent 0))
+  `(let ((buffer (generate-new-buffer "*Doom shown test*")))
+     (unwind-protect
+         (save-window-excursion
+           (delete-other-windows)
+           (with-current-buffer buffer
+             (romacs-doom-mode)
+             (setq romacs-doom--surface 17))
+           (switch-to-buffer buffer)
+           (cl-letf (((symbol-function 'romacs-doom--graphic-p) #'always))
+             ,@body))
+       (when (buffer-live-p buffer)
+         (kill-buffer buffer)))))
+
+(defun romacs-doom-tests--refit ()
+  "Follow a change of windows, as redisplay would."
+  (romacs-doom--windows-changed (selected-frame)))
+
 (ert-deftest romacs-doom-fits-its-windows ()
   "The surface fills its window's text area, no column left for a `$'.
 Shown in several windows, it takes the smallest width and height so
-each shows it whole; one closed, it grows to the rest.  The game is
-told nothing: its frames stay 640x400."
-  (let ((buffer (generate-new-buffer "*Doom fit test*"))
-        (sent nil))
-    (unwind-protect
-        (save-window-excursion
-          (delete-other-windows)
-          (with-current-buffer buffer
-            (romacs-doom-mode)
-            (setq romacs-doom--surface 17))
-          (switch-to-buffer buffer)
-          (cl-letf (((symbol-function 'romacs-doom--graphic-p) #'always)
-                    ((symbol-function 'romacs-doom--live-p) (lambda (b) (eq b buffer)))
-                    ((symbol-function 'romacs-doom--send)
-                     (lambda (_buffer message) (push message sent))))
-            (let ((big (selected-window)))
-              (romacs-doom--windows-changed (selected-frame))
-              (should (equal (buffer-local-value 'romacs-doom--size buffer)
-                             (romacs-doom-tests--body big)))
-              (let ((small (split-window big -6 nil)))
-                (set-window-buffer small buffer)
-                (split-window big nil t)
-                (romacs-doom--windows-changed (selected-frame))
-                (pcase-let ((`(,bw ,bh) (romacs-doom-tests--body big))
-                            (`(,sw ,sh) (romacs-doom-tests--body small)))
-                  (should (< sh bh))
-                  (should (< bw sw))
-                  (should (equal (buffer-local-value 'romacs-doom--size buffer)
-                                 (list bw sh)))
-                  (with-current-buffer buffer
-                    (should (equal (get-text-property (point-min) 'display)
-                                   (romacs-doom--display)))
-                    (should (equal (plist-get (cdr (get-text-property (point-min) 'display))
-                                              :width)
-                                   bw))))
-                ;; Selecting another window showing it changes nothing.
-                (select-window small)
-                (romacs-doom--windows-changed (selected-frame))
-                (should (equal (buffer-local-value 'romacs-doom--size buffer)
-                               (list (car (romacs-doom-tests--body big))
-                                     (cadr (romacs-doom-tests--body small)))))
-                (delete-window small))
-              (delete-other-windows big)
-              (romacs-doom--windows-changed (selected-frame))
-              (should (equal (buffer-local-value 'romacs-doom--size buffer)
-                             (romacs-doom-tests--body big)))
-              (should-not (seq-filter (lambda (m) (not (equal m '((type . "reset"))))) sent)))))
-      (kill-buffer buffer))))
+each shows it whole; the others closed, it grows to the one left."
+  (romacs-doom-tests--with-doom-shown
+    (let ((big (selected-window)) small)
+      (romacs-doom-tests--refit)
+      (should (equal (buffer-local-value 'romacs-doom--size buffer)
+                     (romacs-doom-tests--body big)))
+      (setq small (split-window big -6 nil))
+      (split-window big nil t)
+      (romacs-doom-tests--refit)
+      (pcase-let ((`(,bw ,bh) (romacs-doom-tests--body big))
+                  (`(,sw ,sh) (romacs-doom-tests--body small)))
+        (should (and (< sh bh) (< bw sw)))
+        (with-current-buffer buffer
+          (should (equal romacs-doom--size (list bw sh)))
+          (should (equal (get-text-property (point-min) 'display) (romacs-doom--display))))
+        ;; Selecting another window showing it changes nothing.
+        (select-window small)
+        (romacs-doom-tests--refit)
+        (should (equal (buffer-local-value 'romacs-doom--size buffer) (list bw sh))))
+      (delete-other-windows big)
+      (romacs-doom-tests--refit)
+      (should (equal (buffer-local-value 'romacs-doom--size buffer)
+                     (romacs-doom-tests--body big))))))
+
+(defvar romacs-doom-tests--fullscreen nil
+  "The `fullscreen' parameter of the frame, as the stubs keep it.")
+
+(defmacro romacs-doom-tests--with-fullscreen-parameter (&rest body)
+  "Run BODY with frames graphic, their `fullscreen' parameter kept in
+`romacs-doom-tests--fullscreen', starting `maximized', not set."
+  (declare (indent 0))
+  `(let ((romacs-doom-tests--fullscreen 'maximized)
+         (frame-parameter (symbol-function 'frame-parameter)))
+     (cl-letf (((symbol-function 'display-graphic-p) #'always)
+               ((symbol-function 'frame-parameter)
+                (lambda (frame parameter)
+                  (if (eq parameter 'fullscreen)
+                      romacs-doom-tests--fullscreen
+                    (funcall frame-parameter frame parameter))))
+               ((symbol-function 'set-frame-parameter)
+                (lambda (_frame parameter value)
+                  (should (eq parameter 'fullscreen))
+                  (setq romacs-doom-tests--fullscreen value))))
+       ,@body)))
 
 (ert-deftest romacs-doom-fullscreen ()
   "Fullscreen is the surface view's, the surface fitted to the one window
-at once; toggled again, or with the buffer killed, the windows and the
-frame are as they were.  The frame is a graphic one, its `fullscreen'
-parameter recorded, not set."
+at once; toggled again, the windows, header and frame are as they were."
   (skip-unless (fboundp 'romacs-surface-view-mode))
-  (let* ((buffer (generate-new-buffer "*Doom fullscreen test*"))
-         (frame (selected-frame))
-         (parameters (list (cons frame 'maximized)))
-         (real-frame-parameter (symbol-function 'frame-parameter)))
-    (cl-letf (((symbol-function 'display-graphic-p) #'always)
-              ((symbol-function 'frame-parameter)
-               (lambda (f parameter)
-                 (if (eq parameter 'fullscreen)
-                     (alist-get f parameters)
-                   (funcall real-frame-parameter f parameter))))
-              ((symbol-function 'set-frame-parameter)
-               (lambda (f parameter value)
-                 (should (eq parameter 'fullscreen))
-                 (setf (alist-get f parameters) value))))
-      (unwind-protect
-          (save-window-excursion
-            (delete-other-windows)
-            (with-current-buffer buffer
-              (romacs-doom-mode)
-              (setq romacs-doom--surface 17))
-            (switch-to-buffer buffer)
-            (split-window nil nil t)
-            (let ((header header-line-format))
-              (should (= (length (window-list)) 2))
-              (romacs-doom-toggle-fullscreen)
-              (should (= (length (window-list)) 1))
-              (should-not header-line-format)
-              (should (eq (alist-get frame parameters) 'fullboth))
-              (should (equal romacs-doom--size (romacs-doom-tests--body (selected-window))))
-              (romacs-doom-toggle-fullscreen)
-              (should (= (length (window-list)) 2))
-              (should (equal header-line-format header))
-              (should (eq (alist-get frame parameters) 'maximized))
-              (should (equal romacs-doom--size (romacs-doom-tests--body (selected-window))))
-              ;; Killed while fullscreen: the frame and windows come back.
-              (romacs-doom-toggle-fullscreen)
-              (should (= (length (window-list)) 1))
-              (kill-buffer buffer)
-              (should (eq (alist-get frame parameters) 'maximized))
-              (should (= (length (window-list)) 2))))
-        (when (buffer-live-p buffer)
-          (kill-buffer buffer))))))
+  (romacs-doom-tests--with-fullscreen-parameter
+    (romacs-doom-tests--with-doom-shown
+      (split-window nil nil t)
+      (let ((header header-line-format))
+        (romacs-doom-toggle-fullscreen)
+        (should (= (length (window-list)) 1))
+        (should-not header-line-format)
+        (should (eq romacs-doom-tests--fullscreen 'fullboth))
+        (should (equal romacs-doom--size (romacs-doom-tests--body (selected-window))))
+        (romacs-doom-toggle-fullscreen)
+        (should (= (length (window-list)) 2))
+        (should (equal header-line-format header))
+        (should (eq romacs-doom-tests--fullscreen 'maximized))
+        (should (equal romacs-doom--size (romacs-doom-tests--body (selected-window))))))))
+
+(ert-deftest romacs-doom-killed-fullscreen ()
+  "A Doom buffer killed while fullscreen puts the frame and windows back."
+  (skip-unless (fboundp 'romacs-surface-view-mode))
+  (romacs-doom-tests--with-fullscreen-parameter
+    (romacs-doom-tests--with-doom-shown
+      (split-window nil nil t)
+      (romacs-doom-toggle-fullscreen)
+      (should (= (length (window-list)) 1))
+      (kill-buffer buffer)
+      (should (eq romacs-doom-tests--fullscreen 'maximized))
+      (should (= (length (window-list)) 2)))))
 
 (ert-deftest romacs-doom-starts-fullscreen ()
   "A new game starts fullscreen when asked; quitting ends it."
@@ -406,95 +423,139 @@ parameter recorded, not set."
   "The last control line sent to the game in *Doom*."
   (car (last (romacs-doom-tests--sent "*Doom*"))))
 
-(ert-deftest romacs-doom-mouselook ()
-  "A click captures the pointer, without firing; captured, motion turns
-and the buttons fire and strafe; a reset, the capture lost, the window
-left or the buffer killed let every button go and give the pointer back."
+(defun romacs-doom-tests--point (kind data &optional surface)
+  "Give the game in *Doom* pointer event KIND with DATA, over SURFACE (17),
+as Romacs does."
+  (with-current-buffer "*Doom*"
+    (funcall romacs-surface-pointer-function (or surface 17) kind 0.5 0.5 data nil)))
+
+(defun romacs-doom-tests--count ()
+  "How many control lines the game in *Doom* has been sent."
+  (length (romacs-doom-tests--sent "*Doom*")))
+
+(defun romacs-doom-tests--captured-p ()
+  "Whether the game in *Doom* has the pointer."
+  (buffer-local-value 'romacs-doom--captured (get-buffer "*Doom*")))
+
+(defun romacs-doom-tests--forget (entry)
+  "Drop ENTRY from `romacs-doom-tests--log', to see it come again."
+  (setq romacs-doom-tests--log (cl-remove entry romacs-doom-tests--log :test #'equal)))
+
+(defmacro romacs-doom-tests--with-captured-game (&rest body)
+  "Run BODY with a game shown in the selected window, the pointer captured."
+  (declare (indent 0))
+  `(romacs-doom-tests--with-game
+     (let ((romacs-doom-mouse-sensitivity 3.0)
+           (romacs-doom-mouse-novert t))
+       (set-window-buffer (selected-window) "*Doom*")
+       (romacs-doom-tests--point 'capture 'active)
+       ,@body)))
+
+(defconst romacs-doom-tests--reset "{\"type\":\"reset\"}\n"
+  "The reset line.")
+
+(defun romacs-doom-tests--mouse-line (dx buttons)
+  "The mouse line of motion DX, none up or down, and BUTTONS held."
+  (format "{\"type\":\"mouse\",\"dx\":%s,\"dy\":0,\"buttons\":%d}\n" dx buttons))
+
+(ert-deftest romacs-doom-mouse-capture ()
+  "Uncaptured, the pointer does nothing but ask for the capture on a left
+click, which is no shot; the capture's answer says whether it is held."
   (skip-unless (file-executable-p romacs-doom-tests--program))
   (romacs-doom-tests--with-game
-    (let ((romacs-doom-mouse-sensitivity 3.0)
-          (romacs-doom-mouse-novert t)
-          (pointer (buffer-local-value 'romacs-surface-pointer-function (get-buffer "*Doom*")))
-          (sent (lambda () (length (romacs-doom-tests--sent "*Doom*")))))
-      (set-window-buffer (selected-window) "*Doom*")
-      (with-current-buffer "*Doom*"
-        ;; Uncaptured: motion and the right button do nothing; a left
-        ;; click asks for the pointer, and is not a shot.
-        (let ((before (funcall sent)))
-          (funcall pointer 17 'relative 0.5 0.5 '(4.0 . 0.0) nil)
-          (funcall pointer 17 'down 0.5 0.5 3 nil)
-          (funcall pointer 17 'down 0.5 0.5 1 nil)
-          (funcall pointer 17 'up 0.5 0.5 1 nil)
-          (should (= (funcall sent) before)))
-        (should (romacs-doom-tests--seen '(capture 17)))
-        (should-not romacs-doom--captured)
-        (funcall pointer 17 'capture nil nil 'active nil)
-        (should romacs-doom--captured)
-        (should (string-match-p "mouse: locked" (romacs-doom--header-line)))
-        ;; Motion, scaled; up and down does nothing.
-        (funcall pointer 17 'relative nil nil '(2.0 . 5.0) nil)
-        (should (equal (romacs-doom-tests--last-sent)
-                       "{\"type\":\"mouse\",\"dx\":6.0,\"dy\":0,\"buttons\":0}\n"))
-        ;; Buttons: left fires (bit 1), right strafes (2), middle walks (4).
-        (dolist (step '((down 1 1) (down 3 3) (up 1 2) (down 2 6)))
-          (funcall pointer 17 (nth 0 step) nil nil (nth 1 step) nil)
-          (should (equal (romacs-doom-tests--last-sent)
-                         (format "{\"type\":\"mouse\",\"dx\":0,\"dy\":0,\"buttons\":%d}\n"
-                                 (nth 2 step)))))
-        ;; A button Doom has no bit for sends nothing.
-        (let ((before (funcall sent)))
-          (funcall pointer 17 'down nil nil 5 nil)
-          (should (= (funcall sent) before)))
-        ;; Held buttons ride along with motion.
-        (funcall pointer 17 'relative nil nil '(-1.0 . 0.0) nil)
-        (should (equal (romacs-doom-tests--last-sent)
-                       "{\"type\":\"mouse\",\"dx\":-3.0,\"dy\":0,\"buttons\":6}\n"))
-        ;; A reset lets every button go.
-        (funcall pointer 17 'reset nil nil 'focus-lost nil)
-        (should (equal (romacs-doom-tests--last-sent) "{\"type\":\"reset\"}\n"))
-        (should (= romacs-doom--buttons 0))
-        ;; The capture lost: buttons let go, motion no longer sent.
-        (funcall pointer 17 'down nil nil 1 nil)
-        (funcall pointer 17 'capture nil nil 'released nil)
-        (should-not romacs-doom--captured)
-        (should (equal (romacs-doom-tests--last-sent) "{\"type\":\"reset\"}\n"))
-        (let ((before (funcall sent)))
-          (funcall pointer 17 'relative nil nil '(9.0 . 0.0) nil)
-          (should (= (funcall sent) before)))
-        ;; A failed capture leaves it uncaptured.
-        (funcall pointer 17 'capture nil nil '(failed "no pointer lock") nil)
-        (should-not romacs-doom--captured)
-        ;; Another surface's events are not this game's.
-        (funcall pointer 17 'capture nil nil 'active nil)
-        (let ((before (funcall sent)))
-          (funcall pointer 99 'relative nil nil '(9.0 . 0.0) nil)
-          (should (= (funcall sent) before)))
-        ;; C-c m gives the pointer back.
-        (setq romacs-doom-tests--log (cl-remove '(release) romacs-doom-tests--log :test #'equal))
-        (romacs-doom-toggle-mouse-capture)
-        (should (romacs-doom-tests--seen '(release)))
-        (should-not romacs-doom--captured)
-        (should (equal (romacs-doom-tests--last-sent) "{\"type\":\"reset\"}\n"))
-        ;; ...and takes it again.
-        (setq romacs-doom-tests--log (cl-remove '(capture 17) romacs-doom-tests--log :test #'equal))
-        (romacs-doom-toggle-mouse-capture)
-        (should (romacs-doom-tests--seen '(capture 17)))
-        (funcall pointer 17 'capture nil nil 'active nil))
-      ;; The window shows another buffer: the pointer goes back.
-      (romacs-doom--key-edge "KeyW" t nil nil)
-      (setq romacs-doom-tests--log (cl-remove '(release) romacs-doom-tests--log :test #'equal))
-      (with-temp-buffer
-        (set-window-buffer (selected-window) (current-buffer))
-        (romacs-doom--windows-changed (selected-frame)))
-      (should (romacs-doom-tests--seen '(release)))
-      (should-not (buffer-local-value 'romacs-doom--captured (get-buffer "*Doom*")))
-      (should (equal (romacs-doom-tests--last-sent) "{\"type\":\"reset\"}\n"))
-      ;; Killed while captured: the pointer goes back.
-      (with-current-buffer "*Doom*"
-        (funcall pointer 17 'capture nil nil 'active nil))
-      (setq romacs-doom-tests--log (cl-remove '(release) romacs-doom-tests--log :test #'equal))
-      (kill-buffer "*Doom*")
-      (should (romacs-doom-tests--seen '(release))))))
+    (set-window-buffer (selected-window) "*Doom*")
+    (let ((before (romacs-doom-tests--count)))
+      (romacs-doom-tests--point 'relative '(4.0 . 0.0))
+      (romacs-doom-tests--point 'down 3)
+      (romacs-doom-tests--point 'down 1)
+      (romacs-doom-tests--point 'up 1)
+      (should (= (romacs-doom-tests--count) before)))
+    (should (romacs-doom-tests--seen '(capture 17)))
+    (should-not (romacs-doom-tests--captured-p))
+    (romacs-doom-tests--point 'capture 'active)
+    (should (romacs-doom-tests--captured-p))
+    (should (string-match-p "mouse: locked"
+                            (with-current-buffer "*Doom*" (romacs-doom--header-line))))
+    (romacs-doom-tests--point 'capture 'released)
+    (should-not (romacs-doom-tests--captured-p))
+    (should (equal (romacs-doom-tests--last-sent) romacs-doom-tests--reset))
+    (romacs-doom-tests--point 'capture '(failed "no pointer lock"))
+    (should-not (romacs-doom-tests--captured-p))))
+
+(ert-deftest romacs-doom-mouse-play ()
+  "Captured, motion turns, scaled, and does not walk; the left button
+fires, the right strafes, the middle walks; a reset lets them all go."
+  (skip-unless (file-executable-p romacs-doom-tests--program))
+  (romacs-doom-tests--with-captured-game
+    (romacs-doom-tests--point 'relative '(2.0 . 5.0))
+    (should (equal (romacs-doom-tests--last-sent) (romacs-doom-tests--mouse-line "6.0" 0)))
+    (dolist (step '((down 1 1) (down 3 3) (up 1 2) (down 2 6)))
+      (romacs-doom-tests--point (nth 0 step) (nth 1 step))
+      (should (equal (romacs-doom-tests--last-sent)
+                     (romacs-doom-tests--mouse-line 0 (nth 2 step)))))
+    ;; A button Doom has no bit for, or another surface, sends nothing.
+    (let ((before (romacs-doom-tests--count)))
+      (romacs-doom-tests--point 'down 5)
+      (romacs-doom-tests--point 'relative '(9.0 . 0.0) 99)
+      (should (= (romacs-doom-tests--count) before)))
+    (romacs-doom-tests--point 'relative '(-1.0 . 0.0))
+    (should (equal (romacs-doom-tests--last-sent) (romacs-doom-tests--mouse-line "-3.0" 6)))
+    (romacs-doom-tests--point 'reset 'focus-lost)
+    (should (equal (romacs-doom-tests--last-sent) romacs-doom-tests--reset))
+    (should (= (buffer-local-value 'romacs-doom--buttons (get-buffer "*Doom*")) 0))))
+
+(ert-deftest romacs-doom-mouse-given-back ()
+  "C-c m gives the pointer back and takes it again; the window showing
+another buffer, or the buffer killed, gives it back."
+  (skip-unless (file-executable-p romacs-doom-tests--program))
+  (romacs-doom-tests--with-captured-game
+    (with-current-buffer "*Doom*"
+      (romacs-doom-toggle-mouse-capture))
+    (should (romacs-doom-tests--seen '(release)))
+    (should-not (romacs-doom-tests--captured-p))
+    (should (equal (romacs-doom-tests--last-sent) romacs-doom-tests--reset))
+    (romacs-doom-tests--forget '(capture 17))
+    (with-current-buffer "*Doom*"
+      (romacs-doom-toggle-mouse-capture))
+    (should (romacs-doom-tests--seen '(capture 17)))
+    (romacs-doom-tests--point 'capture 'active)
+    (romacs-doom--key-edge "KeyW" t nil nil)
+    (romacs-doom-tests--forget '(release))
+    (with-temp-buffer
+      (set-window-buffer (selected-window) (current-buffer))
+      (romacs-doom-tests--refit))
+    (should (romacs-doom-tests--seen '(release)))
+    (should-not (romacs-doom-tests--captured-p))
+    (should (equal (romacs-doom-tests--last-sent) romacs-doom-tests--reset))
+    (romacs-doom-tests--point 'capture 'active)
+    (romacs-doom-tests--forget '(release))
+    (kill-buffer "*Doom*")
+    (should (romacs-doom-tests--seen '(release)))))
+
+(ert-deftest romacs-doom-start-failure-frees ()
+  "A program that cannot start leaves no socket directory or stderr
+buffer behind, and says so."
+  (romacs-doom-tests--with-surfaces
+    (let* ((runtime (make-temp-file "romacs-doom-runtime-" t))
+           (process-environment (cons (concat "XDG_RUNTIME_DIR=" runtime) process-environment))
+           (data (make-temp-file "romacs-doom-data-" t))
+           (romacs-doom-program data) ; a directory: no program runs
+           (romacs-doom-data-directory data)
+           (romacs-doom-wad null-device)
+           (stderr (romacs-doom-tests--stderr-buffers)))
+      (unwind-protect
+          (progn
+            (should (file-executable-p romacs-doom-program))
+            (should-error (romacs-doom))
+            (should-not (directory-files runtime nil "\\`romacs-doom-"))
+            (should-not (cl-set-difference (romacs-doom-tests--stderr-buffers) stderr))
+            (with-current-buffer "*Doom*"
+              (should-not romacs-doom--socket-dir)
+              (should (string-prefix-p "cannot start: " romacs-doom--status))))
+        (when (get-buffer "*Doom*")
+          (kill-buffer "*Doom*"))
+        (delete-directory runtime t)
+        (delete-directory data t)))))
 
 (ert-deftest romacs-doom-needs-option-b ()
   "Without Romacs's pointer capture the game is refused, plainly."

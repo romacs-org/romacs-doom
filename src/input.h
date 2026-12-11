@@ -48,6 +48,7 @@ struct input {
     unsigned buttons;           /* the mask held */
     unsigned clicked;           /* buttons pressed since the last take */
     unsigned buttons_posted;    /* the mask Doom last saw */
+    bool must_post;             /* post the buttons, even unchanged: a reset */
 };
 
 void input_init(struct input *input);
@@ -57,7 +58,8 @@ void input_init(struct input *input);
 int input_key(struct input *input, const char *code, bool pressed, bool repeat);
 /* Mouse motion DX, DY since the last message, with BUTTONS held now. */
 void input_mouse(struct input *input, double dx, double dy, unsigned buttons);
-/* Release every held key and mouse button. */
+/* Release every held key and mouse button: Doom is told all are up,
+ * whatever it was told before. */
 void input_reset(struct input *input);
 /* The oldest queued event: true with *EVENT set, false when empty. */
 bool input_pop(struct input *input, struct input_event *event);
@@ -65,7 +67,8 @@ bool input_pop(struct input *input, struct input_event *event);
  * queued.  Returns how many. */
 int input_take(struct input *input, struct input_event *out, int max);
 /* This tic's mouse event: true with *MOUSE set when there is motion or
- * the buttons changed, false when Doom need not hear of the mouse. */
+ * the buttons changed, false when Doom need not hear of the mouse.  A
+ * change of buttons goes alone, its motion left for the next tic. */
 bool input_take_mouse(struct input *input, struct input_mouse *mouse);
 
 #endif

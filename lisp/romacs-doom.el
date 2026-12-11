@@ -610,32 +610,45 @@ go with the last Doom buffer."
                       (buffer-list))
       (romacs-doom--hook-windows nil))))
 
+(defun romacs-doom--spawn (program wad dir stderr)
+  "Run PROGRAM with WAD, its frame socket in DIR and its stderr in STDERR."
+  (let ((default-directory (file-name-as-directory romacs-doom-data-directory)))
+    (make-process
+     :name "romacs-doom"
+     :command `(,program "--frame-socket" ,(expand-file-name "frames.sock" dir)
+                         "-iwad" ,wad ,@romacs-doom-extra-arguments)
+     :connection-type 'pipe
+     :coding 'utf-8-unix
+     :noquery t
+     :stderr stderr
+     :filter #'romacs-doom--filter
+     :sentinel #'romacs-doom--sentinel)))
+
 (defun romacs-doom--start (buffer program wad)
-  "Run PROGRAM with WAD for BUFFER, which shows it once it is ready."
+  "Run PROGRAM with WAD for BUFFER, which shows it once it is ready.
+A program that cannot start leaves neither its socket directory nor its
+stderr buffer behind."
   (with-current-buffer buffer
     (let* ((temporary-file-directory
             (file-name-as-directory (or (getenv "XDG_RUNTIME_DIR") temporary-file-directory)))
            (dir (make-temp-file "romacs-doom-" t))
-           (default-directory (file-name-as-directory romacs-doom-data-directory))
            (stderr (generate-new-buffer " *romacs-doom stderr*" t)))
       (set-file-modes dir #o700)
       (setq romacs-doom--socket-dir dir
             romacs-doom--wad-file wad
             romacs-doom--pending "")
-      (let ((process
-             (make-process
-              :name "romacs-doom"
-              :command `(,program "--frame-socket" ,(expand-file-name "frames.sock" dir)
-                                  "-iwad" ,wad ,@romacs-doom-extra-arguments)
-              :connection-type 'pipe
-              :coding 'utf-8-unix
-              :noquery t
-              :stderr stderr
-              :filter #'romacs-doom--filter
-              :sentinel #'romacs-doom--sentinel)))
-        (process-put process 'romacs-doom-buffer buffer)
-        (process-put process 'romacs-doom-stderr stderr)
-        (setq romacs-doom--process process)))))
+      (condition-case err
+          (let ((process (romacs-doom--spawn program wad dir stderr)))
+            (process-put process 'romacs-doom-buffer buffer)
+            (process-put process 'romacs-doom-stderr stderr)
+            (setq romacs-doom--process process))
+        (error
+         (when-let* ((pipe (get-buffer-process stderr)))
+           (delete-process pipe))
+         (kill-buffer stderr)
+         (romacs-doom--release buffer)
+         (romacs-doom--set-status buffer (format "cannot start: %s" (error-message-string err)))
+         (signal (car err) (cdr err)))))))
 
 ;;;; Fullscreen
 

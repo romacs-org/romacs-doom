@@ -391,7 +391,7 @@ static void test_input(void)
     CHECK(input_take(&in, batch, 63) == 0);
 }
 
-static void test_input_mouse(void)
+static void test_input_motion(void)
 {
     struct input in;
     struct input_mouse m;
@@ -416,29 +416,39 @@ static void test_input_mouse(void)
     input_mouse(&in, 1e6, -1e6, 0);
     CHECK(input_take_mouse(&in, &m) && m.dx == INPUT_MAX_MOTION && m.dy == -INPUT_MAX_MOTION);
     CHECK(!input_take_mouse(&in, &m));
-
-    /* Buttons are the mask held: posted when it changes. */
-    input_init(&in);
+    /* Held buttons ride along with motion. */
     input_mouse(&in, 0, 0, 1);
-    CHECK(input_take_mouse(&in, &m) && m.buttons == 1 && m.dx == 0);
-    CHECK(!input_take_mouse(&in, &m)); /* still held: nothing new */
+    CHECK(input_take_mouse(&in, &m) && m.buttons == 1);
     input_mouse(&in, 5, 0, 1);
     CHECK(input_take_mouse(&in, &m) && m.buttons == 1 && m.dx == 5);
-    input_mouse(&in, 0, 0, 3);
-    CHECK(input_take_mouse(&in, &m) && m.buttons == 3);
-    input_mouse(&in, 0, 0, 2);
-    CHECK(input_take_mouse(&in, &m) && m.buttons == 2);
-    input_mouse(&in, 0, 0, 0);
-    CHECK(input_take_mouse(&in, &m) && m.buttons == 0);
-    CHECK(!input_take_mouse(&in, &m));
+}
+
+static void test_input_buttons(void)
+{
+    struct input in;
+    struct input_mouse m;
+    input_init(&in);
+    /* The mask held, posted when it changes. */
+    const unsigned masks[] = { 1, 3, 2, 0 };
+    for (int i = 0; i < 4; i++) {
+        input_mouse(&in, 0, 0, masks[i]);
+        CHECK(input_take_mouse(&in, &m) && m.buttons == (int)masks[i] && m.dx == 0);
+        CHECK(!input_take_mouse(&in, &m));
+    }
+    /* DOOM-08: a change goes alone, its motion the next tic: Doom's menu
+     * takes a moving mouse event, and play would miss the release. */
+    input_mouse(&in, 0, 0, 1);
+    input_take_mouse(&in, &m);
+    input_mouse(&in, 200, 0, 0);
+    CHECK(input_take_mouse(&in, &m) && m.buttons == 0 && m.dx == 0 && m.dy == 0);
+    CHECK(input_take_mouse(&in, &m) && m.buttons == 0 && m.dx == 200);
     /* A click within one tic is down for that tic, up the next. */
     input_mouse(&in, 0, 0, 1);
     input_mouse(&in, 0, 0, 0);
     CHECK(input_take_mouse(&in, &m) && m.buttons == 1);
     CHECK(input_take_mouse(&in, &m) && m.buttons == 0);
     CHECK(!input_take_mouse(&in, &m));
-
-    /* Reset lets the buttons go, so Doom sees them up, and drops motion. */
+    /* Reset lets keys and buttons go and drops motion. */
     input_mouse(&in, 0, 0, 5);
     input_key(&in, "KeyW", true, false);
     CHECK(input_take_mouse(&in, &m) && m.buttons == 5);
@@ -448,8 +458,10 @@ static void test_input_mouse(void)
     CHECK(!input_take_mouse(&in, &m));
     struct input_event e;
     CHECK(input_pop(&in, &e) && e.pressed && input_pop(&in, &e) && !e.pressed);
-    /* Reset with nothing held tells Doom nothing. */
+    /* ...and tells Doom all are up even when it was told so before:
+     * what Doom was told is not always what play saw. */
     input_reset(&in);
+    CHECK(input_take_mouse(&in, &m) && m.buttons == 0 && m.dx == 0);
     CHECK(!input_take_mouse(&in, &m));
 }
 
@@ -487,6 +499,11 @@ static void test_control_parse(void)
     CHECK(parse("{\"type\":\"key\",\"code\":\"ThisCodeIsFarTooLongForAnyKeyboardKey\",\"pressed\":true}", &m) < 0);
     CHECK(parse("{\"type\":\"res\x01" "et\"}", &m) < 0);
 
+}
+
+static void test_control_parse_mouse(void)
+{
+    struct control_msg m;
     /* Mouse: motion either way, whole or not; buttons a small mask. */
     CHECK(parse("{\"type\":\"mouse\",\"dx\":12,\"dy\":-3,\"buttons\":1}", &m) == 0);
     CHECK(m.type == CONTROL_MOUSE && m.dx == 12 && m.dy == -3 && m.buttons == 1);
@@ -584,6 +601,28 @@ static int connect_to(const char *path);
 /* The producer in this process, against a peer on its socket: frames
  * are painted opaque, at their own size, in the one region; an equal
  * frame is not painted again. */
+/* Connect a peer to F, listening on PATH, through the hello and the
+ * region's map: the peer's socket, its decoder in *D. */
+static int peer_in_process(struct frames *f, const char *path, struct decoder *d)
+{
+    uint8_t hello[64], body[256];
+    int fd = connect_to(path);
+    CHECK(fd >= 0 && frames_on_readable(f) == 0 && f->state == FRAMES_HANDSHAKE);
+    size_t len = wire_hello_encode((uint32_t)getpid(), hello, sizeof hello);
+    CHECK(channel_send_record(fd, 0, CLASS_HELLO, KIND_HELLO, hello, (uint32_t)len, -1) == 0);
+    CHECK(frames_on_readable(f) == 0 && f->state == FRAMES_READY);
+    decoder_init(d);
+    struct wire_header h;
+    CHECK(read_record(fd, d, &h, body, sizeof body, NULL, NULL, 1000) == 1 && h.class_id == CLASS_HELLO);
+    int region_fd = -1;
+    struct region_map map;
+    CHECK(expect_record(fd, d, KIND_REGION_MAP, body, &region_fd));
+    CHECK(wire_region_map_decode(body, REGION_MAP_LEN, &map) == 0 && map.region_id == 1 && map.size == 2 * SLOT);
+    if (region_fd >= 0)
+        close(region_fd);
+    return fd;
+}
+
 static void test_frames_in_process(void)
 {
     char dir[] = "/tmp/romacs-doom-unit.XXXXXX", path[128];
@@ -594,39 +633,23 @@ static void test_frames_in_process(void)
     uint32_t *a = numbered_source(WIDTH, HEIGHT), *b = numbered_source(WIDTH, HEIGHT);
     b[0] = 0x123456;
     frames_present(&f, a); /* staged before anyone connects */
-
-    int fd = connect_to(path);
-    CHECK(fd >= 0 && frames_on_readable(&f) == 0 && f.state == FRAMES_HANDSHAKE);
-    uint8_t hello[64], body[256];
-    size_t len = wire_hello_encode((uint32_t)getpid(), hello, sizeof hello);
-    CHECK(channel_send_record(fd, 0, CLASS_HELLO, KIND_HELLO, hello, (uint32_t)len, -1) == 0);
-    CHECK(frames_on_readable(&f) == 0 && f.state == FRAMES_READY);
     struct decoder d;
-    decoder_init(&d);
+    int fd = peer_in_process(&f, path, &d);
+    uint8_t body[256], ack[ACK_LEN];
     struct wire_header h;
-    CHECK(read_record(fd, &d, &h, body, sizeof body, NULL, NULL, 1000) == 1 && h.class_id == CLASS_HELLO);
-    int region_fd = -1;
-    struct region_map map;
     struct shm_paint paint;
-    CHECK(expect_record(fd, &d, KIND_REGION_MAP, body, &region_fd));
-    CHECK(wire_region_map_decode(body, REGION_MAP_LEN, &map) == 0 && map.region_id == 1 && map.size == 2 * SLOT);
-    if (region_fd >= 0)
-        close(region_fd);
     CHECK(expect_record(fd, &d, KIND_SHM_PAINT, body, NULL));
     CHECK(wire_shm_paint_decode(body, SHM_PAINT_LEN, &paint) == 0 && paint.seq == 1 && paint.region_id == 1);
-
-    uint64_t seq = 1;
-    uint8_t ack[ACK_LEN];
     wire_ack_encode(&(struct ack){ 1, 1 }, ack);
-    CHECK(channel_send_record(fd, seq++, CLASS_SURFACE_FRAMES, KIND_ACK, ack, sizeof ack, -1) == 0);
+    CHECK(channel_send_record(fd, 1, CLASS_SURFACE_FRAMES, KIND_ACK, ack, sizeof ack, -1) == 0);
     CHECK(frames_on_readable(&f) == 0 && !f.in_flight);
     /* The same frame again: nothing to paint. */
     frames_present(&f, a);
     CHECK(read_record(fd, &d, &h, body, sizeof body, NULL, NULL, 50) == 0);
+    /* Another: painted in the other slot, as is, opaque. */
     frames_present(&f, b);
     CHECK(expect_record(fd, &d, KIND_SHM_PAINT, body, NULL));
     CHECK(wire_shm_paint_decode(body, SHM_PAINT_LEN, &paint) == 0 && paint.seq == 2);
-
     CHECK(paint.width == WIDTH && paint.height == HEIGHT && paint.stride == WIDTH * 4);
     CHECK(paint.format == FORMAT_BGRA8_SRGB && paint.offset == SLOT);
     const uint32_t *px = (const uint32_t *)(f.region.map + paint.offset);
@@ -634,7 +657,6 @@ static void test_frames_in_process(void)
     for (uint32_t i = 0; i < WIDTH * HEIGHT; i++)
         same &= px[i] == (b[i] | FRAMES_OPAQUE);
     CHECK(same);
-
     /* Closing unmaps the region. */
     frames_close(&f);
     CHECK(expect_record(fd, &d, KIND_REGION_UNMAP, body, NULL) && wire_get_u64(body) == 1);
@@ -1261,101 +1283,167 @@ static void play(struct peer *p, int ms)
         peer_ack(p, paint.seq);
 }
 
-/* Paint and acknowledge for MS milliseconds; the last paint in *LAST. */
-static void play_last(struct peer *p, int ms, struct shm_paint *last)
+/* Real Doom in E1M1, driven like Romacs: its peer, the last paint, and
+ * a frame to compare with.  The 3D view is the top VIEW_H rows; the
+ * status bar's ammo count is at its left. */
+enum { VIEW_H = 336, AMMO_X1 = 100, AMMO_Y0 = 340, AMMO_Y1 = 380 };
+#define VIEW_SAMPLES ((int)((WIDTH / 3 + 1) * (VIEW_H / 3)))
+
+struct level {
+    struct child c;
+    struct peer p;
+    struct shm_paint last;
+    uint32_t *before;
+};
+
+/* Paint and acknowledge for MS milliseconds. */
+static void level_play(struct level *l, int ms)
 {
     long end = now_ms() + ms;
-    while (now_ms() < end && peer_paint(p, last, 500) == 1)
-        peer_ack(p, last->seq);
+    while (now_ms() < end && peer_paint(&l->p, &l->last, 500) == 1)
+        peer_ack(&l->p, l->last.seq);
 }
 
-/* How many of the pixels of X0..X1 x Y0..Y1, every third, differ
- * between the frame in BEFORE (copied from SHOT) and the last paint. */
-static int changed(const struct peer *p, const struct shm_paint *paint, const uint32_t *before,
-                   uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1)
+/* Start Doom in E1M1 and play past the level's start.  0, or -1 with
+ * nothing to free but level_end's. */
+static int level_start(struct level *l, const char *program, const char *wad)
+{
+    const char *args[] = { "-iwad", wad, "-warp", "1", "1", NULL };
+    memset(l, 0, sizeof *l);
+    l->before = malloc(SLOT);
+    CHECK(spawn(&l->c, program, args) == 0);
+    if (!l->before || peer_connect(&l->p, &l->c) < 0)
+        return -1;
+    level_play(l, 1500);
+    return 0;
+}
+
+static void level_end(struct level *l, bool connected)
+{
+    if (connected) {
+        CHECK(send_line(&l->c, "{\"type\":\"quit\"}\n") == 0);
+        peer_ack(&l->p, l->last.seq);
+        CHECK(reap(&l->c, 5000) == 0);
+        munmap((void *)l->p.region, l->p.size);
+        close(l->p.fd);
+    }
+    free(l->before);
+    cleanup_child(&l->c);
+}
+
+/* Keep the last paint to compare with. */
+static void level_shot(struct level *l)
+{
+    for (uint32_t y = 0; y < HEIGHT; y++)
+        for (uint32_t x = 0; x < WIDTH; x++)
+            l->before[y * WIDTH + x] = pixel(&l->p, &l->last, x, y);
+}
+
+/* How many of X0..X1 x Y0..Y1's pixels, every third, changed since the
+ * shot. */
+static int level_changed(const struct level *l, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1)
 {
     int n = 0;
     for (uint32_t y = y0; y < y1; y += 3)
         for (uint32_t x = x0; x < x1; x += 3)
-            n += pixel(p, paint, x, y) != before[y * WIDTH + x];
+            n += pixel(&l->p, &l->last, x, y) != l->before[y * WIDTH + x];
     return n;
 }
 
-static void shot(const struct peer *p, const struct shm_paint *paint, uint32_t *out)
+static int view_changed(const struct level *l)
 {
-    for (uint32_t y = 0; y < HEIGHT; y++)
-        for (uint32_t x = 0; x < WIDTH; x++)
-            out[y * WIDTH + x] = pixel(p, paint, x, y);
+    return level_changed(l, 0, WIDTH, 0, VIEW_H);
 }
 
-/* The mouse in E1M1: motion turns the view, a click fires the pistol.
- * The 3D view is the top 336 rows; the status bar's ammo count is at
- * its left.  Both are measured against the same span left idle, as the
- * status bar's face and lights change frames unprompted. */
-static void test_doom_mouse(const char *program)
+static int ammo_changed(const struct level *l)
 {
-    char buf[512];
-    const char *wad = find_wad(buf, sizeof buf);
-    if (!wad)
-        return;
-    enum { VIEW_H = 336, AMMO_X1 = 100, AMMO_Y0 = 340, AMMO_Y1 = 380 };
-    const int view_samples = (WIDTH / 3 + 1) * (VIEW_H / 3);
-    const char *args[] = { "-iwad", wad, "-warp", "1", "1", NULL };
-    struct child c;
-    struct peer p;
-    uint32_t *before = malloc(SLOT);
-    CHECK(spawn(&c, program, args) == 0);
-    if (!before || peer_connect(&p, &c) < 0)
-        goto out;
-    struct shm_paint last = { 0 };
-    play_last(&p, 1500, &last); /* past the level's start */
+    return level_changed(l, 0, AMMO_X1, AMMO_Y0, AMMO_Y1);
+}
 
-    shot(&p, &last, before);
-    play_last(&p, 600, &last);
-    int idle_view = changed(&p, &last, before, 0, WIDTH, 0, VIEW_H);
-    int idle_ammo = changed(&p, &last, before, 0, AMMO_X1, AMMO_Y0, AMMO_Y1);
+/* Whether the ammo count changes while MS milliseconds are played. */
+static bool firing_for(struct level *l, int ms)
+{
+    level_shot(l);
+    level_play(l, ms);
+    return ammo_changed(l) > 0;
+}
 
-    /* About 90 degrees to the right: 2000 units, at 8/65536 of a turn each. */
-    shot(&p, &last, before);
-    for (int i = 0; i < 40; i++)
-        CHECK(send_line(&c, "{\"type\":\"mouse\",\"dx\":50,\"dy\":0,\"buttons\":0}\n") == 0);
-    play_last(&p, 600, &last);
-    int turned = changed(&p, &last, before, 0, WIDTH, 0, VIEW_H);
-    int turn_ammo = changed(&p, &last, before, 0, AMMO_X1, AMMO_Y0, AMMO_Y1);
+static void level_send(struct level *l, const char *lines)
+{
+    CHECK(send_line(&l->c, lines) == 0);
+}
 
-    /* A click, pressed and released within one tic, fires once. */
-    shot(&p, &last, before);
-    CHECK(send_line(&c, "{\"type\":\"mouse\",\"dx\":0,\"dy\":0,\"buttons\":1}\n"
-                        "{\"type\":\"mouse\",\"dx\":0,\"dy\":0,\"buttons\":0}\n") == 0);
-    play_last(&p, 800, &last);
-    int fired_ammo = changed(&p, &last, before, 0, AMMO_X1, AMMO_Y0, AMMO_Y1);
+#define MOUSE(dx, buttons) "{\"type\":\"mouse\",\"dx\":" #dx ",\"dy\":0,\"buttons\":" #buttons "}\n"
+#define KEY(code, pressed) "{\"type\":\"key\",\"code\":\"" code "\",\"pressed\":" pressed "}\n"
+#define TAP(code) KEY(code, "true") KEY(code, "false")
 
-    printf("real Doom mouse: view changed idle %d, turned %d of %d; ammo changed idle %d, "
-           "turning %d, firing %d\n",
-           idle_view, turned, view_samples, idle_ammo, turn_ammo, fired_ammo);
-    /* Measured: idle about 8% (E1M1's lights flicker), turned about 85%. */
-    CHECK(idle_view < view_samples / 6);
-    CHECK(turned > view_samples / 2 && turned > 5 * idle_view);
-    CHECK(idle_ammo == 0 && turn_ammo == 0);
-    CHECK(fired_ammo > 20);
+/* The mouse in E1M1: motion turns the view, a click fires the pistol.
+ * Both are measured against the same span left idle, as the status
+ * bar's face and E1M1's lights change frames unprompted. */
+static void test_doom_mouse(const char *program, const char *wad)
+{
+    struct level l;
+    bool up = level_start(&l, program, wad) == 0;
+    if (up) {
+        level_shot(&l);
+        level_play(&l, 600);
+        int idle_view = view_changed(&l), idle_ammo = ammo_changed(&l);
+        /* About 90 degrees to the right: 2000 units, at 8/65536 of a turn each. */
+        level_shot(&l);
+        for (int i = 0; i < 40; i++)
+            level_send(&l, MOUSE(50, 0));
+        level_play(&l, 600);
+        int turned = view_changed(&l), turn_ammo = ammo_changed(&l);
+        /* A click, pressed and released within one tic, fires once. */
+        level_shot(&l);
+        level_send(&l, MOUSE(0, 1) MOUSE(0, 0));
+        level_play(&l, 800);
+        int fired_ammo = ammo_changed(&l);
+        printf("real Doom mouse: view changed idle %d, turned %d of %d; ammo changed idle %d, "
+               "turning %d, firing %d\n",
+               idle_view, turned, VIEW_SAMPLES, idle_ammo, turn_ammo, fired_ammo);
+        /* Measured: idle about 8% (E1M1's lights flicker), turned about 85%. */
+        CHECK(idle_view < VIEW_SAMPLES / 6);
+        CHECK(turned > VIEW_SAMPLES / 2 && turned > 5 * idle_view);
+        CHECK(idle_ammo == 0 && turn_ammo == 0);
+        CHECK(fired_ammo > 20);
+        /* Held fire, then a reset: Doom sees the button up, and stops. */
+        level_send(&l, MOUSE(0, 1));
+        CHECK(firing_for(&l, 600));
+        level_send(&l, "{\"type\":\"reset\"}\n");
+        level_play(&l, 1200);
+        CHECK(!firing_for(&l, 800));
+    }
+    level_end(&l, up);
+}
 
-    /* Held fire, then a reset: Doom sees the button up, and stops. */
-    CHECK(send_line(&c, "{\"type\":\"mouse\",\"dx\":0,\"dy\":0,\"buttons\":1}\n") == 0);
-    play_last(&p, 300, &last);
-    CHECK(send_line(&c, "{\"type\":\"reset\"}\n") == 0);
-    play_last(&p, 1200, &last);
-    shot(&p, &last, before);
-    play_last(&p, 800, &last);
-    CHECK(changed(&p, &last, before, 0, AMMO_X1, AMMO_Y0, AMMO_Y1) == 0);
+/* DOOM-08: fire held, the menu opened, the button let go while moving
+ * sideways, the menu closed.  Doom's menu takes a mouse event that moves
+ * it as a menu key, so a release riding with motion never reached play,
+ * and fire stayed held, through a later reset too. */
+static void menu_release(struct level *l, const char *after)
+{
+    level_send(l, MOUSE(0, 1));
+    CHECK(firing_for(l, 600));
+    level_send(l, TAP("Escape"));
+    level_play(l, 300);
+    level_send(l, MOUSE(200, 0));
+    level_play(l, 300);
+    level_send(l, TAP("Escape"));
+    level_send(l, after);
+    level_play(l, 1200); /* the last shot's animation ends */
+    CHECK(!firing_for(l, 1000));
+}
 
-    CHECK(send_line(&c, "{\"type\":\"quit\"}\n") == 0);
-    peer_ack(&p, last.seq);
-    CHECK(reap(&c, 5000) == 0);
-    munmap((void *)p.region, p.size);
-    close(p.fd);
-out:
-    free(before);
-    cleanup_child(&c);
+static void test_doom_menu_release(const char *program, const char *wad)
+{
+    struct level l;
+    bool up = level_start(&l, program, wad) == 0;
+    if (up) {
+        menu_release(&l, "");
+        menu_release(&l, "{\"type\":\"reset\"}\n");
+    }
+    level_end(&l, up);
 }
 
 /* DOOM-07: the game's own quit ends the process.  doomgeneric's I_Quit
@@ -1394,8 +1482,10 @@ int main(int argc, char **argv)
     test_socketpair_roundtrip();
     test_keymap();
     test_input();
-    test_input_mouse();
+    test_input_motion();
+    test_input_buttons();
     test_control_parse();
+    test_control_parse_mouse();
     test_control_stream();
     test_frames_in_process();
     char *program = argc > 1 ? realpath(argv[1], NULL) : NULL;
@@ -1404,7 +1494,12 @@ int main(int argc, char **argv)
         test_pattern_mouse(program);
         test_exit_paths(program);
         test_doom_end_to_end(program);
-        test_doom_mouse(program);
+        char buf[512];
+        const char *wad = find_wad(buf, sizeof buf);
+        if (wad) {
+            test_doom_mouse(program, wad);
+            test_doom_menu_release(program, wad);
+        }
         test_doom_menu_quit(program);
         free(program);
     } else {

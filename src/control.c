@@ -116,52 +116,77 @@ static bool scan_value(struct scan *s, enum value_kind *kind, char *out, size_t 
     return scan_number(s, number);
 }
 
+/* What a message's members said, beyond its fields. */
+struct seen {
+    char type[16];
+    bool code, pressed, buttons;
+};
+
+/* A "key": value member into MSG and SEEN.  False when malformed. */
+static bool take_member(struct scan *s, struct control_msg *msg, struct seen *seen)
+{
+    char key[32], value[CONTROL_MAX_CODE];
+    enum value_kind kind;
+    double number = 0;
+    if (!scan_string(s, key, sizeof key) || !take(s, ':')
+        || !scan_value(s, &kind, value, sizeof value, &number))
+        return false;
+    if (strcmp(key, "type") == 0) {
+        if (kind != VALUE_STRING || strlen(value) >= sizeof seen->type)
+            return false;
+        strcpy(seen->type, value);
+    } else if (strcmp(key, "code") == 0) {
+        if (kind != VALUE_STRING)
+            return false;
+        strcpy(msg->code, value);
+        seen->code = true;
+    } else if (strcmp(key, "pressed") == 0 || strcmp(key, "repeat") == 0) {
+        if (kind != VALUE_TRUE && kind != VALUE_FALSE)
+            return false;
+        *(key[0] == 'p' ? &msg->pressed : &msg->repeat) = kind == VALUE_TRUE;
+        seen->pressed |= key[0] == 'p';
+    } else if (strcmp(key, "dx") == 0 || strcmp(key, "dy") == 0) {
+        if (kind != VALUE_NUMBER)
+            return false;
+        number = fmax(-CONTROL_MAX_MOTION, fmin(CONTROL_MAX_MOTION, number));
+        *(key[1] == 'x' ? &msg->dx : &msg->dy) = number;
+    } else if (strcmp(key, "buttons") == 0) {
+        if (kind != VALUE_NUMBER || number != floor(number) || number < 0
+            || number > CONTROL_MAX_BUTTONS)
+            return false;
+        msg->buttons = (uint32_t)number;
+        seen->buttons = true;
+    }
+    return true;
+}
+
+/* MSG's type, from what SEEN says: 0, or -1 for no message we know. */
+static int settle_type(const struct seen *seen, struct control_msg *msg)
+{
+    if (strcmp(seen->type, "key") == 0 && seen->code && seen->pressed)
+        msg->type = CONTROL_KEY;
+    else if (strcmp(seen->type, "mouse") == 0 && seen->buttons)
+        msg->type = CONTROL_MOUSE;
+    else if (strcmp(seen->type, "reset") == 0)
+        msg->type = CONTROL_RESET;
+    else if (strcmp(seen->type, "quit") == 0)
+        msg->type = CONTROL_QUIT;
+    else
+        return -1;
+    return 0;
+}
+
 int control_parse(const char *line, size_t len, struct control_msg *msg)
 {
     struct scan s = { line, line + len };
-    char type[16] = "";
-    bool has_code = false, has_pressed = false, has_buttons = false;
+    struct seen seen = { "", false, false, false };
     memset(msg, 0, sizeof *msg);
     if (!take(&s, '{'))
         return -1;
     if (!take(&s, '}')) {
         do {
-            char key[32], value[CONTROL_MAX_CODE];
-            enum value_kind kind;
-            double number = 0;
-            if (!scan_string(&s, key, sizeof key) || !take(&s, ':')
-                || !scan_value(&s, &kind, value, sizeof value, &number))
+            if (!take_member(&s, msg, &seen))
                 return -1;
-            if (strcmp(key, "type") == 0) {
-                if (kind != VALUE_STRING || strlen(value) >= sizeof type)
-                    return -1;
-                strcpy(type, value);
-            } else if (strcmp(key, "code") == 0) {
-                if (kind != VALUE_STRING)
-                    return -1;
-                strcpy(msg->code, value);
-                has_code = true;
-            } else if (strcmp(key, "pressed") == 0 || strcmp(key, "repeat") == 0) {
-                if (kind != VALUE_TRUE && kind != VALUE_FALSE)
-                    return -1;
-                if (key[0] == 'p') {
-                    msg->pressed = kind == VALUE_TRUE;
-                    has_pressed = true;
-                } else {
-                    msg->repeat = kind == VALUE_TRUE;
-                }
-            } else if (strcmp(key, "dx") == 0 || strcmp(key, "dy") == 0) {
-                if (kind != VALUE_NUMBER)
-                    return -1;
-                number = fmax(-CONTROL_MAX_MOTION, fmin(CONTROL_MAX_MOTION, number));
-                *(key[1] == 'x' ? &msg->dx : &msg->dy) = number;
-            } else if (strcmp(key, "buttons") == 0) {
-                if (kind != VALUE_NUMBER || number != floor(number) || number < 0
-                    || number > CONTROL_MAX_BUTTONS)
-                    return -1;
-                msg->buttons = (uint32_t)number;
-                has_buttons = true;
-            }
         } while (take(&s, ','));
         if (!take(&s, '}'))
             return -1;
@@ -169,17 +194,7 @@ int control_parse(const char *line, size_t len, struct control_msg *msg)
     skip_space(&s);
     if (s.at != s.end)
         return -1;
-    if (strcmp(type, "key") == 0 && has_code && has_pressed)
-        msg->type = CONTROL_KEY;
-    else if (strcmp(type, "mouse") == 0 && has_buttons)
-        msg->type = CONTROL_MOUSE;
-    else if (strcmp(type, "reset") == 0)
-        msg->type = CONTROL_RESET;
-    else if (strcmp(type, "quit") == 0)
-        msg->type = CONTROL_QUIT;
-    else
-        return -1;
-    return 0;
+    return settle_type(&seen, msg);
 }
 
 void control_reader_init(struct control_reader *reader)

@@ -83,6 +83,7 @@ void input_reset(struct input *input)
             release(input, i);
     input->mouse_dx = input->mouse_dy = 0;
     input->buttons = input->clicked = 0;
+    input->must_post = true;
 }
 
 /* The whole part of *MOTION, within INPUT_MAX_MOTION; the fraction stays
@@ -96,15 +97,20 @@ static int take_motion(double *motion)
 
 bool input_take_mouse(struct input *input, struct input_mouse *mouse)
 {
+    unsigned buttons = input->buttons | input->clicked;
+    if (input->must_post || buttons != input->buttons_posted) {
+        /* Without motion: Doom's menu takes a mouse event that moves it
+         * for a menu key, and play would never see these buttons. */
+        input->clicked = 0;
+        input->must_post = false;
+        input->buttons_posted = buttons;
+        *mouse = (struct input_mouse){ .buttons = (int)buttons };
+        return true;
+    }
     mouse->dx = take_motion(&input->mouse_dx);
     mouse->dy = take_motion(&input->mouse_dy);
-    unsigned buttons = input->buttons | input->clicked;
-    input->clicked = 0;
-    if (mouse->dx == 0 && mouse->dy == 0 && buttons == input->buttons_posted)
-        return false;
-    input->buttons_posted = buttons;
     mouse->buttons = (int)buttons;
-    return true;
+    return mouse->dx != 0 || mouse->dy != 0;
 }
 
 bool input_pop(struct input *input, struct input_event *event)
