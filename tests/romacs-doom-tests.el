@@ -295,11 +295,11 @@ when that changes."
           (should (= (funcall sent) (1+ before)))
           (romacs-doom-tests--expect-size window scale))))))
 
-(ert-deftest romacs-doom-refits-on-selection-and-scale ()
-  "DOOM-FS-02: selecting another, smaller window showing the game fits
-the game to that window.  DOOM-FS-03: so does the frame coming back
-focused at another scale (another monitor).  The game is a stand-in: a
-Doom buffer with a surface, whose messages are recorded."
+(ert-deftest romacs-doom-refits-on-multi-window-and-scale ()
+  "When several windows show the same Doom buffer, the shared surface
+fits the smallest window among them so `C-x o' to the wider pane never
+truncates the narrower one to `$'.  Closing the smaller window expands
+back to the remaining pane, and a monitor scale change refits."
   (let ((buffer (generate-new-buffer "*Doom selection test*"))
         (sent nil))
     (unwind-protect
@@ -318,17 +318,26 @@ Doom buffer with a surface, whose messages are recorded."
                          (lambda (_buffer message) (push message sent))))
                 (should (memq #'romacs-doom--schedule-fit
                               (default-value 'window-selection-change-functions)))
-                (dolist (window (list big small big))
-                  ;; As `window-selection-change-functions' runs it.
-                  (select-window window)
-                  (romacs-doom--schedule-fit)
-                  (romacs-doom-tests--settle)
-                  (pcase-let ((`(,dw ,dh ,w ,h) (romacs-doom-tests--size-of window scale)))
-                    (should (equal (car sent) `((type . "resize") (width . ,dw) (height . ,dh))))
+                ;; Both windows showing the buffer: fits the smaller one even
+                ;; when `big' is selected, and `C-x o' sends no churn.
+                (pcase-let ((`(,sdw ,sdh ,sw ,sh) (romacs-doom-tests--size-of small scale)))
+                  (dolist (window (list big small big))
+                    (select-window window)
+                    (romacs-doom--schedule-fit)
+                    (romacs-doom-tests--settle)
+                    (should (equal (car sent) `((type . "resize") (width . ,sdw) (height . ,sdh))))
                     (should (equal (buffer-local-value 'romacs-doom--size buffer)
-                                   (list dw dh w h)))))
-                (should (= (length sent) 3))
-                (should-not (equal (nth 0 sent) (nth 1 sent)))
+                                   (list sdw sdh sw sh)))))
+                (should (= (length sent) 1))
+                ;; Closing the smaller window expands to `big'.
+                (delete-window small)
+                (romacs-doom--schedule-fit)
+                (romacs-doom-tests--settle)
+                (pcase-let ((`(,bdw ,bdh ,bw ,bh) (romacs-doom-tests--size-of big scale)))
+                  (should (equal (car sent) `((type . "resize") (width . ,bdw) (height . ,bdh))))
+                  (should (equal (buffer-local-value 'romacs-doom--size buffer)
+                                 (list bdw bdh bw bh))))
+                (should (= (length sent) 2))
                 ;; Focused again, on a monitor of half the scale.
                 (should (advice-function-member-p #'romacs-doom--focus-changed
                                                   after-focus-change-function))
@@ -338,7 +347,7 @@ Doom buffer with a surface, whose messages are recorded."
                 (romacs-doom-tests--settle)
                 (pcase-let ((`(,dw ,dh ,_ ,_) (romacs-doom-tests--size-of big scale)))
                   (should (equal (car sent) `((type . "resize") (width . ,dw) (height . ,dh)))))
-                (should (= (length sent) 4))))))
+                (should (= (length sent) 3))))))
       (kill-buffer buffer))))
 
 (defvar romacs-pane-header)

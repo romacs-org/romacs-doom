@@ -272,12 +272,11 @@ pixels are character cells, and it is as large as its terminal."
   "Device pixels per frame pixel on WINDOW's frame."
   (if (fboundp 'romacs-device-scale) (romacs-device-scale (window-frame window)) 1.0))
 
-(defun romacs-doom--window (buffer)
-  "The window BUFFER's game takes its size from, or nil: the selected one
-when it shows BUFFER, else any that does."
-  (if (eq (window-buffer (selected-window)) buffer)
-      (selected-window)
-    (get-buffer-window buffer t)))
+(defun romacs-doom--windows (buffer)
+  "All live windows on graphic frames showing BUFFER."
+  (seq-filter (lambda (window)
+                (romacs-doom--graphic-p (window-frame window)))
+              (get-buffer-window-list buffer nil t)))
 
 (defun romacs-doom--draw ()
   "Make the current buffer's text the game's surface, at its size."
@@ -299,13 +298,17 @@ truncated, and shows only the truncation glyph."
 (defun romacs-doom--wanted-size (buffer)
   "The size BUFFER's game should have now, as `romacs-doom--size' gives
 it, or nil when it has no surface or no window on a graphic frame
-\(`romacs-doom--graphic-p') to take a size from."
+\(`romacs-doom--graphic-p') to take a size from.
+When several windows show BUFFER, the smallest width and height among
+them is used so none truncates the shared surface to `$'."
   (with-current-buffer buffer
     (when-let* ((romacs-doom--surface)
-                (window (romacs-doom--window buffer))
-                ((romacs-doom--graphic-p (window-frame window))))
-      (apply #'romacs-doom--fit-size
-             (append (romacs-doom--body-size window) (list (romacs-doom--scale window)))))))
+                (windows (romacs-doom--windows buffer)))
+      (let* ((sizes (mapcar #'romacs-doom--body-size windows))
+             (width (apply #'min (mapcar #'car sizes)))
+             (height (apply #'min (mapcar #'cadr sizes)))
+             (scale (apply #'max (mapcar #'romacs-doom--scale windows))))
+        (romacs-doom--fit-size width height scale)))))
 
 (defun romacs-doom--stale-p (buffer)
   "Whether BUFFER's game runs at a size other than the one it should have."
